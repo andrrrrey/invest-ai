@@ -638,15 +638,16 @@ def generate_risk_score(application: dict) -> dict:
         f"  - Прогнозируемость ROI (x1): {vs.get('roi_predictability', '—')}\n"
         f"  - Масштабируемость (x2): {vs.get('scalability', '—')}\n"
         f"  - Unit-экономика (x2): {vs.get('unit_economics', '—')}\n\n"
-        "Верни строго JSON (только JSON, без Markdown):\n"
-        '{"overall_risk": "низкий|умеренный|высокий",'
+        "Верни строго JSON (только JSON, без Markdown). Поле commentary — первым, "
+        "каждый пункт списков — одно короткое предложение:\n"
+        '{"commentary": "2-3 предложения с ключевым выводом",'
+        '"overall_risk": "низкий|умеренный|высокий",'
         '"risk_scores": {"execution_risk": 1-5, "market_risk": 1-5, "financial_risk": 1-5, "strategic_risk": 1-5},'
-        '"risk_reasons": ["причина 1", "причина 2", "причина 3"],'
-        '"controls": ["контроль 1", "контроль 2"],'
-        '"stage_gate_recommendations": ["критерий 1", "критерий 2"],'
         '"recommended_route": "fast_track|efficiency_play|backlog_stop",'
         '"manual_review_required": true|false,'
-        '"commentary": "2-3 предложения с ключевым выводом"}\n\n'
+        '"risk_reasons": ["причина 1", "причина 2", "причина 3"],'
+        '"controls": ["контроль 1", "контроль 2"],'
+        '"stage_gate_recommendations": ["критерий 1", "критерий 2"]}\n\n'
         "ВАЖНЫЕ ПРАВИЛА ДЛЯ manual_review_required:\n"
         "- Устанавливай manual_review_required: TRUE только для ПОГРАНИЧНЫХ или СЛОЖНЫХ случаев: "
         "умеренный риск, неоднозначные метрики, нетипичная ситуация, требующая экспертного суждения.\n"
@@ -665,7 +666,9 @@ def generate_risk_score(application: dict) -> dict:
             application.get("op_mvz_sub2"),
         ],
     }
-    text = _strip_fences(_chat(prompt, max_tokens=1000, extra_terms=risk_terms))
+    # Ответ на русском «съедает» много токенов: при лимите 1000 JSON обрезался,
+    # и последнее поле (commentary) терялось — в интерфейсе было «AI недоступен».
+    text = _strip_fences(_chat(prompt, max_tokens=2500, extra_terms=risk_terms))
     data = _loads_lenient(text)
     if data is not None:
         return _normalize_risk_score(data)
@@ -738,7 +741,17 @@ def _normalize_risk_score(data: dict) -> dict:
 
     out["manual_review_required"] = bool(out.get("manual_review_required", False))
 
-    out["commentary"] = _safe_commentary(str(out.get("commentary", "") or ""))
+    commentary = str(out.get("commentary", "") or "").strip()
+    if not commentary:
+        # Модель ответила, но без комментария (например, ответ обрезан по
+        # лимиту токенов). Это не «AI недоступен» — собираем вывод из причин.
+        reasons = out["risk_reasons"][:2]
+        commentary = (
+            "Ключевые риски: " + "; ".join(r.rstrip(".") for r in reasons) + "."
+            if reasons
+            else "Оценка рисков выполнена. Детали — по категориям ниже."
+        )
+    out["commentary"] = _safe_commentary(commentary)
     return out
 
 

@@ -307,6 +307,58 @@
         <div class="grid-layout">
             <!-- ═══ Левая колонка ═══ -->
             <div class="col-main">
+                <!-- Корректировка сумм на согласовании (C&B / CFO) -->
+                <div class="card-block" x-show="canEditAmounts" style="border:1.5px solid var(--accent)">
+                    <div class="block-title" style="justify-content:space-between">
+                        <span><i class="fas fa-pen-to-square" style="color:var(--accent)"></i> Корректировка сумм</span>
+                        <button class="link-btn" x-show="!amountsEdit" @click="startAmountsEdit()">Изменить суммы</button>
+                    </div>
+                    <p x-show="!amountsEdit" style="font-size:13px;color:var(--muted)">Контракт на согласовании: вы можете поправить суммы без возврата на доработку. Все изменения попадут в историю контракта.</p>
+                    <template x-if="amountsEdit">
+                        <div style="display:flex;flex-direction:column;gap:10px">
+                            <div style="font-size:12px;font-weight:700;color:#555" x-text="isLeadership ? 'Премия по этапам, ₽' : 'Вознаграждение по этапам, ₽'"></div>
+                            <template x-for="(m, i) in amountsEdit.milestones" :key="'am' + i">
+                                <div style="display:flex;align-items:center;gap:10px;font-size:13px">
+                                    <span style="flex:1;min-width:0" x-text="(i + 1) + '. ' + m.name"></span>
+                                    <input type="number" min="0" step="1" x-model.number="m.rewardRub"
+                                           style="width:150px;text-align:right;border:1.5px solid #E5E5ED;border-radius:8px;padding:6px 10px">
+                                    <span x-show="!isLeadership" style="width:110px;text-align:right;color:var(--muted)"
+                                          x-text="'≈ ' + amountsCoins(m.rewardRub).toLocaleString('ru-RU') + ' Coin'"></span>
+                                </div>
+                            </template>
+                            <template x-if="!isLeadership && amountsEdit.team.length">
+                                <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px">
+                                    <div style="font-size:12px;font-weight:700;color:#555">Доли участников, Coin</div>
+                                    <template x-for="(t, i) in amountsEdit.team" :key="'at' + i">
+                                        <div style="display:flex;align-items:center;gap:10px;font-size:13px">
+                                            <span style="flex:1;min-width:0" x-text="t.name + (t.role ? ' — ' + t.role : '')"></span>
+                                            <input type="number" min="0" step="1" x-model.number="t.coins"
+                                                   style="width:150px;text-align:right;border:1.5px solid #E5E5ED;border-radius:8px;padding:6px 10px">
+                                        </div>
+                                    </template>
+                                    <div style="font-size:12px" :style="amountsFree() < 0 ? 'color:var(--danger);font-weight:700' : 'color:var(--muted)'"
+                                         x-text="'По этапам: ' + amountsTotalCoins().toLocaleString('ru-RU') + ' Coin · распределено: ' + amountsTeamCoins().toLocaleString('ru-RU') + (amountsFree() < 0 ? ' — превышение!' : ' · резерв: ' + amountsFree().toLocaleString('ru-RU'))"></div>
+                                </div>
+                            </template>
+                            <template x-if="isLeadership">
+                                <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px;font-size:13px">
+                                    <label style="display:flex;flex-direction:column;gap:4px">Оклад, ₽/мес
+                                        <input type="number" min="0" x-model.number="amountsEdit.fixedSalaryMonthly" style="width:170px;border:1.5px solid #E5E5ED;border-radius:8px;padding:6px 10px"></label>
+                                    <label style="display:flex;flex-direction:column;gap:4px">Переменная часть, ₽
+                                        <input type="number" min="0" x-model.number="amountsEdit.variableTotal" style="width:170px;border:1.5px solid #E5E5ED;border-radius:8px;padding:6px 10px"></label>
+                                </div>
+                            </template>
+                            <textarea rows="2" x-model="amountsEdit.comment" placeholder="Комментарий к правке (необязательно)"
+                                      style="border:1.5px solid #E5E5ED;border-radius:8px;padding:8px 10px;font-size:13px"></textarea>
+                            <div style="display:flex;gap:8px">
+                                <button class="act primary" style="width:auto" @click="saveAmounts()" :disabled="amountsBusy"><i class="fas fa-check"></i> Сохранить суммы</button>
+                                <button class="act" style="width:auto" @click="amountsEdit = null; amountsError = ''">Отмена</button>
+                            </div>
+                        </div>
+                    </template>
+                    <p style="color:var(--danger);font-size:12px;font-weight:600;margin-top:8px" x-show="amountsError" x-text="amountsError"></p>
+                </div>
+
                 <div class="tab-nav">
                     <button class="tab-btn" :class="{active: tab==='milestones'}" @click="tab='milestones'"><i class="fas fa-flag-checkered"></i> Этапы</button>
                     <button class="tab-btn" :class="{active: tab==='team'}" @click="tab='team'">
@@ -808,6 +860,60 @@ function scView() {
         },
 
         get isLeadership() { return this.contract.scType === 'leadership'; },
+
+        // ── Корректировка сумм на согласовании (C&B / CFO) ──────────────────
+        approvalRolesMine: getApprovalRoles(),
+        amountsEdit: null,
+        amountsBusy: false,
+        amountsError: '',
+        get canEditAmounts() {
+            return this.contract.status === 'pending_approval' &&
+                (getUserRole() === 'cfo' || this.approvalRolesMine.includes('cb'));
+        },
+        startAmountsEdit() {
+            this.amountsError = '';
+            this.amountsEdit = {
+                milestones: this.contract.milestones.map(m => ({ name: m.name, rewardRub: Number(m.rewardRub) || 0 })),
+                team: this.contract.team.map(t => ({ name: t.name, role: t.role, coins: Number(t.coins) || 0 })),
+                fixedSalaryMonthly: Number(this.contract.fixedSalaryMonthly) || 0,
+                variableTotal: Number(this.contract.variableTotal) || 0,
+                comment: '',
+            };
+        },
+        amountsCoins(rub) { const r = Number(this.contract.navRate) || 0; return r ? Math.round((Number(rub) || 0) / r) : 0; },
+        amountsTotalCoins() { return (this.amountsEdit?.milestones || []).reduce((s, m) => s + this.amountsCoins(m.rewardRub), 0); },
+        amountsTeamCoins() { return (this.amountsEdit?.team || []).reduce((s, t) => s + (Number(t.coins) || 0), 0); },
+        amountsFree() { return this.amountsTotalCoins() - this.amountsTeamCoins(); },
+        async saveAmounts() {
+            if (!this.amountsEdit) return;
+            this.amountsBusy = true;
+            this.amountsError = '';
+            const e = this.amountsEdit;
+            const body = {
+                milestones: e.milestones.map((m, index) => ({ index, rewardRub: Number(m.rewardRub) || 0 })),
+                team: this.isLeadership ? [] : e.team.map((t, index) => ({ index, coins: Number(t.coins) || 0 })),
+                comment: e.comment || null,
+            };
+            if (this.isLeadership) {
+                body.fixedSalaryMonthly = Number(e.fixedSalaryMonthly) || 0;
+                body.variableTotal = Number(e.variableTotal) || 0;
+            }
+            try {
+                const res = await authFetch('/api/v1/projects/' + this.projectId + '/contract-amounts', {
+                    method: 'PATCH', body: JSON.stringify(body),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) { this.amountsError = data.detail || 'Не удалось сохранить суммы'; return; }
+                this.amountsEdit = null;
+                this.statusMsg = data.changes ? 'Суммы обновлены' : 'Изменений нет';
+                this.statusMsgType = 'ok';
+                await this.loadContract(this.projectId, { silent: true });
+            } catch (err) {
+                if (err.message !== 'Unauthorized') this.amountsError = 'Ошибка сети';
+            } finally {
+                this.amountsBusy = false;
+            }
+        },
         get canApprove() { const r = getUserRole(); return r === 'cfo' || r === 'manager'; },
         get isCfoUser() { return getUserRole() === 'cfo'; },
         // Автор контракта (создатель; у старых записей — ответственный).
@@ -839,6 +945,7 @@ function scView() {
             const id = new URLSearchParams(window.location.search).get('id');
             if (!id) { this.loading = false; this.notFound = true; return; }
             this.loadContract(id);
+            document.addEventListener('approval-roles-updated', () => { this.approvalRolesMine = getApprovalRoles(); });
             window.addEventListener('route-updated', () => { if (this.projectId) this.loadContract(this.projectId, { silent: true }); });
             if (window.location.hash === '#approval' || window.location.hash === '#order') {
                 setTimeout(() => {
