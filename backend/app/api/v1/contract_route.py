@@ -146,3 +146,137 @@ def history_events(db: Session, project) -> list:
         })
     events.sort(key=lambda e: e["ts"] or "", reverse=True)
     return events
+
+
+# ── Корректировка сумм на этапе согласования ─────────────────────────────────
+
+class MilestoneAmountIn(BaseModel):
+    index: int
+    rewardRub: float
+
+
+class TeamAmountIn(BaseModel):
+    index: int
+    coins: float
+
+
+class ContractAmountsIn(BaseModel):
+    milestones: list[MilestoneAmountIn] = []
+    team: list[TeamAmountIn] = []
+    fixedSalaryMonthly: Optional[float] = None
+    variableTotal: Optional[float] = None
+    comment: Optional[str] = None
+
+
+def can_edit_amounts(db: Session, project, user: User) -> bool:
+    """Суммы контракта на согласовании правят C&B (назначенный в ролях
+    согласования) и CFO как администратор."""
+    if (project.project_type or "") != "smart_contract":
+        return False
+    if (project.status or "draft") != "pending_approval":
+        return False
+    return user.role == "cfo" or "cb" in approval_roles.roles_of(db, user)
+
+
+def _recalc_leadership(scd: dict) -> None:
+    """Пересчитать помесячную разбивку и итоги лидерского контракта."""
+    ms = scd.get("milestones") or []
+    salary = float(scd.get("fixedSalaryMonthly") or 0)
+    months = []
+    for row in scd.get("monthlyBreakdown") or []:
+        row = dict(row)
+        bonus = sum(float(m.get("rewardRub") or 0) for m in ms
+                    if (m.get("deadline") or "")[:7] == row.get("key"))
+        row.update({"bonus": bonus, "salary": salary, "total": salary + bonus})
+        months.append(row)
+    scd["monthlyBreakdown"] = months
+    total_salary = salary * len(months)
+    total_bonus = sum(float(m.get("rewardRub") or 0) for m in ms)
+    grand = total_salary + total_bonus
+    scd["leadershipTotals"] = {
+        "numMonths": len(months), "totalSalary": total_salary, "totalBonus": total_bonus,
+        "grand": grand, "avgMonthly": round(grand / (len(months) or 1)),
+        "variableDiff": float(scd.get("variableTotal") or 0) - total_bonus,
+    }
+
+
+@router.patch("/{project_id}/contract-amounts")
+def update_contract_amounts(
+    project_id: int,
+    body: ContractAmountsIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Правка сумм контракта, пока он на согласовании (без возврата на доработку).
+
+    Меняются только суммы: вознаграждение по этапам (Coin пересчитываются по
+    курсу контракта), Coin участников, оклад и переменная часть лидерского
+    контракта. Каждое изменение пишется в историю контракта.
+    """
+    project = get_accessible_project(project_id, db, current_user)
+    if not can_edit_amounts(db, project, current_user):
+        raise HTTPException(
+            status_code=403,
+            detail="Править суммы контракта на согласовании может C&B или CFO",
+        )
+    from ...services import change_log, audit_service
+
+    scd = dict(project.smart_contract_data or {})
+    leadership = scd.get("scType") == "leadership"
+    milestones = [dict(m) for m in scd.get("milestones") or []]
+    team = [dict(t) for t in scd.get("team") or []]
+    rate = float(scd.get("navRate") or 0)
+
+    for item in body.milestones:
+        if not 0 <= item.index < len(milestones):
+            raise HTTPException(status_code=400, detail=f"Нет этапа №{item.index + 1}")
+        if item.rewardRub < 0:
+            raise HTTPException(status_code=400, detail="Сумма не может быть отрицательной")
+        m = milestones[item.index]
+        m["rewardRub"] = item.rewardRub
+        m["bonusRub"] = item.rewardRub
+        m["coins"] = 0 if leadership or not rate else round(item.rewardRub / rate)
+    for item in body.team:
+        if not 0 <= item.index < len(team):
+            raise HTTPException(status_code=400, detail=f"Нет участника №{item.index + 1}")
+        if item.coins < 0:
+            raise HTTPException(status_code=400, detail="Coin не могут быть отрицательными")
+        team[item.index]["coins"] = round(item.coins)
+
+    if not leadership:
+        total = sum(float(m.get("coins") or 0) for m in milestones)
+        distributed = sum(float(t.get("coins") or 0) for t in team)
+        if distributed > total:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Распределено участникам {distributed:,.0f} Coin — больше, "
+                       f"чем по этапам ({total:,.0f}). Уменьшите доли или увеличьте суммы.".replace(",", " "),
+            )
+        scd["totalCoins"] = total
+
+    for key in ("fixedSalaryMonthly", "variableTotal"):
+        value = getattr(body, key)
+        if value is not None:
+            if value < 0:
+                raise HTTPException(status_code=400, detail="Сумма не может быть отрицательной")
+            scd[key] = value
+
+    before = change_log.snapshot(project)
+    scd["milestones"] = milestones
+    scd["team"] = team
+    if leadership:
+        _recalc_leadership(scd)
+    project.smart_contract_data = scd
+    changed = change_log.record_diff(db, project, before, current_user.id)
+    comment = (body.comment or "").strip()
+    if changed and comment:
+        change_log.log(db, project.id, current_user.id, "amounts_comment",
+                       "Комментарий к правке сумм", None, comment)
+    db.commit()
+    db.refresh(project)
+    if changed:
+        audit_service.log_event(
+            action="contract.amounts.update", actor_type="user", actor_id=str(current_user.id),
+            target_type="project", target_id=str(project.id), meta={"changes": changed}, db=db,
+        )
+    return {"smart_contract_data": project.smart_contract_data, "changes": changed}
