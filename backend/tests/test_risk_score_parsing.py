@@ -150,3 +150,15 @@ def test_regression_truncated_response_still_yields_scores():
     assert out["overall_risk"] == "умеренный"
     assert out["risk_scores"]["execution_risk"] == 3
     assert out["risk_scores"]["market_risk"] == 2
+
+
+def test_normalize_missing_commentary_is_not_ai_unavailable():
+    """Ответ обрезан по лимиту токенов: commentary нет, но оценка есть —
+    пользователь не должен видеть «AI недоступен»."""
+    out = _normalize_risk_score({
+        "overall_risk": "высокий",
+        "risk_scores": {"execution_risk": 3, "market_risk": 4, "financial_risk": 4, "strategic_risk": 3},
+        "risk_reasons": ["Высокая неопределённость спроса", "Нет подтверждённой экономики"],
+    })
+    assert out["commentary"] != "AI недоступен"
+    assert "Высокая неопределённость спроса" in out["commentary"]

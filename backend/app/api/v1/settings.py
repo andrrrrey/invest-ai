@@ -188,6 +188,82 @@ def update_settings(body: SettingsUpdate, _=Depends(require_cfo)) -> dict:
     return {"success": True}
 
 
+_routerai_models_cache: dict = {"at": 0.0, "models": None}
+_ROUTERAI_MODELS_TTL = 600  # секунд
+
+
+def _model_label(model_id: str, name: str | None) -> str:
+    if name:
+        return name
+    tail = model_id.split("/", 1)[-1]
+    return tail.replace("-", " ").title()
+
+
+@router.get("/routerai-models")
+def list_routerai_models(
+    provider: Optional[str] = None,
+    refresh: bool = False,
+    _=Depends(require_cfo),
+) -> dict:
+    """Актуальный список моделей RouterAI (OpenAI-совместимый ``GET /models``).
+
+    ``provider`` — фильтр по префиксу id (например ``anthropic``). Результат
+    кэшируется на 10 минут; ``refresh=true`` — принудительное обновление.
+    Если запрос не удался, возвращается встроенный список (``source=builtin``).
+    """
+    import time
+    import httpx
+
+    key = settings_store.get_routerai_key()
+    if not key:
+        raise HTTPException(status_code=503, detail="RouterAI API ключ не настроен. Введите ключ в настройках.")
+
+    now = time.time()
+    cached = _routerai_models_cache["models"]
+    error = None
+    if refresh or cached is None or now - _routerai_models_cache["at"] > _ROUTERAI_MODELS_TTL:
+        try:
+            resp = httpx.get(
+                f"{ROUTERAI_BASE_URL}/models",
+                headers={"Authorization": f"Bearer {key}"},
+                timeout=15,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            items = payload.get("data", payload) if isinstance(payload, dict) else payload
+            models = []
+            for it in items or []:
+                if isinstance(it, str):
+                    mid, name, ctx = it, None, None
+                elif isinstance(it, dict) and it.get("id"):
+                    mid, name = it["id"], it.get("name")
+                    ctx = it.get("context_length") or it.get("context_window")
+                else:
+                    continue
+                models.append({"id": mid, "name": _model_label(mid, name), "context_length": ctx})
+            models.sort(key=lambda m: m["id"])
+            _routerai_models_cache.update({"at": now, "models": models})
+            cached = models
+        except Exception as exc:  # сеть/ключ/формат — отдаём встроенный список
+            error = f"{type(exc).__name__}: {exc}"
+
+    if cached is None:
+        models = [{"id": k, "name": v, "context_length": None} for k, v in ROUTERAI_MODELS.items()]
+        source = "builtin"
+    else:
+        models = cached
+        source = "routerai"
+    if provider:
+        prefix = provider.strip().lower().rstrip("/") + "/"
+        models = [m for m in models if m["id"].lower().startswith(prefix)]
+    return {
+        "models": models,
+        "source": source,
+        "current": settings_store.get_routerai_model(),
+        "error": error,
+    }
+
+
 @router.post("/test-mattermost-bot")
 def test_mattermost_bot(_=Depends(require_cfo)) -> dict:
     """Проверить бота Hermes: токен (запрос профиля) и состояние слушателя. CFO only."""

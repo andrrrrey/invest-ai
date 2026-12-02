@@ -72,6 +72,37 @@ async function refreshApprovalRoles() {
     } catch (e) { return getApprovalRoles(); }
 }
 
+/**
+ * Сверить роль и имя из localStorage с актуальными данными сервера.
+ *
+ * Роль кэшируется при входе. Если CFO поменял сотруднику роль (например,
+ * «Владелец» → «Менеджер»), интерфейс продолжал работать со старой ролью до
+ * повторного входа: менеджер видел только «свои»/утверждённые проекты и не
+ * видел пунктов меню. Теперь при каждом открытии страницы роль сверяется с
+ * /auth/me, и при расхождении страница перезагружается с новой ролью.
+ */
+async function refreshCurrentUser() {
+    if (!isLoggedIn()) return;
+    try {
+        const res = await authFetch('/api/v1/auth/me');
+        if (!res.ok) return;
+        const me = await res.json();
+        const roleChanged = me.role && me.role !== getUserRole();
+        if (me.full_name) localStorage.setItem('invest_name', me.full_name);
+        if (me.id) localStorage.setItem('invest_user_id', me.id);
+        if (roleChanged) {
+            localStorage.setItem('invest_role', me.role);
+            // Флаг защищает от бесконечной перезагрузки.
+            if (!sessionStorage.getItem('invest_role_reloaded')) {
+                sessionStorage.setItem('invest_role_reloaded', '1');
+                window.location.reload();
+            }
+        } else {
+            sessionStorage.removeItem('invest_role_reloaded');
+        }
+    } catch (e) { /* сеть недоступна — работаем с кэшем */ }
+}
+
 /** Save login result from /api/v1/auth/token response. */
 function saveAuth(data) {
     localStorage.setItem('invest_token',   data.access_token);
@@ -214,6 +245,7 @@ function patchSidebar() {
     // странице; здесь добавляем заголовок группы и ссылку на лидерские.
     patchContractsNav();
     refreshApprovalRoles();
+    refreshCurrentUser();
 
     // Вертикальная прокрутка меню: на невысоких экранах пункты не помещаются,
     // а .app-window обрезает всё по overflow:hidden. Стили страниц у сайдбара

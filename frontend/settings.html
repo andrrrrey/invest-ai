@@ -381,7 +381,47 @@
                     <div>
                         <div class="field">
                             <label>Нейросеть (модель)</label>
-                            <div style="display:flex;flex-direction:column;gap:8px">
+                            <!-- Актуальный список моделей из RouterAI (GET /models) -->
+                            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+                                <select x-model="routeraiVendor" style="flex:0 0 160px;padding:9px 10px;border:1.5px solid #E5E5ED;border-radius:10px;font-size:13px">
+                                    <option value="anthropic">Anthropic (Claude)</option>
+                                    <option value="openai">OpenAI (GPT)</option>
+                                    <option value="google">Google (Gemini)</option>
+                                    <option value="">Все провайдеры</option>
+                                </select>
+                                <input type="text" x-model="routeraiSearch" placeholder="Поиск модели, напр. opus"
+                                       style="flex:1;min-width:160px;padding:9px 12px;border:1.5px solid #E5E5ED;border-radius:10px;font-size:13px">
+                                <button class="btn btn-outline" @click="loadRouteraiModels(true)" :disabled="routeraiModelsLoading" style="padding:9px 14px;font-size:13px">
+                                    <i class="fas" :class="routeraiModelsLoading ? 'fa-spinner fa-spin' : 'fa-rotate'"></i>
+                                    Загрузить список из RouterAI
+                                </button>
+                            </div>
+                            <p class="hint" x-show="routeraiModelsInfo" x-text="routeraiModelsInfo" style="margin-bottom:8px"></p>
+                            <template x-if="routeraiRemote.length">
+                                <div style="display:flex;flex-direction:column;gap:6px;max-height:320px;overflow-y:auto;margin-bottom:10px">
+                                    <template x-for="m in routeraiFiltered()" :key="m.id">
+                                        <label style="display:flex;align-items:center;gap:10px;cursor:pointer;padding:8px 12px;border-radius:10px;border:1.5px solid #E5E5ED;font-size:13px;font-weight:500"
+                                               :style="routeraiModel === m.id ? 'border-color:var(--accent-purple);background:#F0EFFF;color:var(--accent-purple)' : 'background:white;color:#333'"
+                                               @click="selectRouteraiModel(m.id, m.name)">
+                                            <i class="fas fa-brain" style="font-size:14px;width:16px;text-align:center"></i>
+                                            <div>
+                                                <div x-text="m.name"></div>
+                                                <div style="font-size:11px;opacity:0.65;font-weight:400" x-text="m.id + (m.context_length ? ' · контекст ' + Number(m.context_length).toLocaleString('ru-RU') : '')"></div>
+                                            </div>
+                                            <i class="fas fa-check-circle" style="margin-left:auto" x-show="routeraiModel === m.id"></i>
+                                        </label>
+                                    </template>
+                                    <p class="hint" x-show="!routeraiFiltered().length">Нет моделей по фильтру.</p>
+                                </div>
+                            </template>
+                            <div style="display:flex;gap:8px;margin-bottom:10px">
+                                <input type="text" x-model="routeraiCustomModel" placeholder="Или введите id модели вручную, напр. anthropic/claude-opus-4.5"
+                                       style="flex:1;padding:9px 12px;border:1.5px solid #E5E5ED;border-radius:10px;font-size:13px;font-family:monospace">
+                                <button class="btn btn-outline" style="padding:9px 14px;font-size:13px"
+                                        :disabled="!routeraiCustomModel.trim()"
+                                        @click="selectRouteraiModel(routeraiCustomModel.trim())">Применить</button>
+                            </div>
+                            <div style="display:flex;flex-direction:column;gap:8px" x-show="!routeraiRemote.length">
                                 <template x-for="(label, modelId) in routeraiModels" :key="modelId">
                                     <label style="display:flex;align-items:center;gap:10px;cursor:pointer;padding:10px 14px;border-radius:10px;border:1.5px solid #E5E5ED;font-size:13px;font-weight:500"
                                            :style="routeraiModel === modelId ? 'border-color:var(--accent-purple);background:#F0EFFF;color:var(--accent-purple)' : 'background:white;color:#333'"
@@ -856,6 +896,12 @@
             registrationDomain: '',
             savingDomain: false,
             routeraiModel: 'anthropic/claude-sonnet-4.6',
+            routeraiRemote: [],
+            routeraiVendor: 'anthropic',
+            routeraiSearch: '',
+            routeraiCustomModel: '',
+            routeraiModelsLoading: false,
+            routeraiModelsInfo: '',
             routeraiModels: {
                 'anthropic/claude-opus-4.8': 'Claude Opus 4.8',
                 'anthropic/claude-sonnet-4.6': 'Claude Sonnet 4.6',
@@ -924,6 +970,11 @@
                         this.maskedRouteraiKey = data.routerai_api_key_masked;
                         this.routeraiModel = data.routerai_model || 'anthropic/claude-sonnet-4.6';
                         if (data.routerai_models) this.routeraiModels = data.routerai_models;
+                        // Модель, выбранная из полного списка или вручную, тоже видна во встроенном списке.
+                        if (this.routeraiModel && !this.routeraiModels[this.routeraiModel]) {
+                            this.routeraiModels = { ...this.routeraiModels, [this.routeraiModel]: this.routeraiModel };
+                        }
+                        if (this.aiProvider === 'routerai' && data.routerai_api_key_set) this.loadRouteraiModels();
                         if (this.aiProvider === 'routerai') {
                             this.apiKeySet = data.routerai_api_key_set;
                         } else if (this.aiProvider === 'anthropic') {
@@ -999,9 +1050,39 @@
                 }
             },
 
-            async selectRouteraiModel(modelId) {
-                if (this.routeraiModel === modelId) return;
+            routeraiFiltered() {
+                const v = this.routeraiVendor ? this.routeraiVendor + '/' : '';
+                const q = this.routeraiSearch.trim().toLowerCase();
+                return this.routeraiRemote.filter(m =>
+                    (!v || m.id.toLowerCase().startsWith(v)) &&
+                    (!q || m.id.toLowerCase().includes(q) || (m.name || '').toLowerCase().includes(q)));
+            },
+
+            async loadRouteraiModels(refresh = false) {
+                this.routeraiModelsLoading = true;
+                this.routeraiModelsInfo = '';
+                try {
+                    const res = await authFetch('/api/v1/settings/routerai-models' + (refresh ? '?refresh=true' : ''));
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok) { this.routeraiModelsInfo = data.detail || 'Не удалось получить список моделей'; return; }
+                    if (data.source === 'routerai') {
+                        this.routeraiRemote = data.models || [];
+                        this.routeraiModelsInfo = 'Доступно моделей в RouterAI: ' + this.routeraiRemote.length;
+                    } else {
+                        this.routeraiModelsInfo = 'RouterAI не вернул список (' + (data.error || 'нет ответа') + '). Показан встроенный список; id модели можно ввести вручную.';
+                    }
+                } catch (e) {
+                    this.routeraiModelsInfo = 'Ошибка сети при загрузке списка моделей';
+                } finally {
+                    this.routeraiModelsLoading = false;
+                }
+            },
+
+            async selectRouteraiModel(modelId, label) {
+                if (!modelId || this.routeraiModel === modelId) return;
+                if (label && !this.routeraiModels[modelId]) this.routeraiModels = { ...this.routeraiModels, [modelId]: label };
                 this.routeraiModel = modelId;
+                this.routeraiCustomModel = '';
                 try {
                     await authFetch('/api/v1/settings/', {
                         method: 'POST',
