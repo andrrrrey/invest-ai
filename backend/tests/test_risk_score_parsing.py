@@ -162,3 +162,31 @@ def test_normalize_missing_commentary_is_not_ai_unavailable():
     })
     assert out["commentary"] != "AI недоступен"
     assert "Высокая неопределённость спроса" in out["commentary"]
+
+
+def test_empty_ai_response_retries_then_raises(monkeypatch):
+    """Пустой ответ модели — повтор, затем ошибка, а не оценка «по умолчанию»."""
+    import pytest
+    from app.services import ai_service
+    calls = []
+    monkeypatch.setattr(ai_service, "_chat", lambda *a, **k: calls.append(k.get("max_tokens")) or "")
+    with pytest.raises(ai_service.AIEmptyResponse):
+        ai_service.generate_risk_score({"name": "X"})
+    assert len(calls) == 2
+
+
+def test_empty_then_valid_response_is_used(monkeypatch):
+    from app.services import ai_service
+    answers = iter(["", '{"commentary": "Ок", "overall_risk": "низкий"}'])
+    monkeypatch.setattr(ai_service, "_chat", lambda *a, **k: next(answers))
+    out = ai_service.generate_risk_score({"name": "X"})
+    assert out["overall_risk"] == "низкий" and out["commentary"] == "Ок"
+
+
+def test_completion_text_handles_none_and_parts():
+    from types import SimpleNamespace as NS
+    from app.services.ai_service import _completion_text
+    none = NS(choices=[NS(message=NS(content=None), finish_reason="length")], model="m", usage=None)
+    assert _completion_text(none, "routerai") == ""
+    parts = NS(choices=[NS(message=NS(content=[{"type": "text", "text": "{\"a\":1}"}]), finish_reason="stop")])
+    assert _completion_text(parts, "routerai") == '{"a":1}'

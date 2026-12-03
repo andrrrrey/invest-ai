@@ -35,6 +35,38 @@ SYSTEM_PROMPT = (
 )
 
 
+class AIEmptyResponse(RuntimeError):
+    """Провайдер ответил, но без текста (пустой content)."""
+
+
+def _completion_text(response, provider: str) -> str:
+    """Достать текст из ответа OpenAI-совместимого API.
+
+    ``content`` бывает ``None`` (модель потратила весь лимит на «размышления»
+    или ответ отфильтрован) или списком частей — раньше это давало пустую
+    строку и оценку «по умолчанию» без объяснения причины.
+    """
+    choice = response.choices[0] if getattr(response, "choices", None) else None
+    if choice is None:
+        logger.warning("AI %s: ответ без choices", provider)
+        return ""
+    content = getattr(choice.message, "content", None)
+    if isinstance(content, list):
+        content = "".join(
+            (part.get("text") if isinstance(part, dict) else getattr(part, "text", "")) or ""
+            for part in content
+        )
+    text = (content or "").strip()
+    if not text:
+        usage = getattr(response, "usage", None)
+        logger.warning(
+            "AI %s: пустой ответ (finish_reason=%s, model=%s, usage=%s)",
+            provider, getattr(choice, "finish_reason", None),
+            getattr(response, "model", None), usage,
+        )
+    return text
+
+
 def _chat_openai(prompt: str, max_tokens: int = 700) -> str:
     key = settings_store.get_openai_key()
     if not key:
@@ -48,7 +80,7 @@ def _chat_openai(prompt: str, max_tokens: int = 700) -> str:
         max_completion_tokens=max_tokens,
         temperature=0.4,
     )
-    return response.choices[0].message.content.strip()
+    return _completion_text(response, "openai")
 
 
 def _chat_anthropic(prompt: str, max_tokens: int = 700) -> str:
@@ -62,7 +94,10 @@ def _chat_anthropic(prompt: str, max_tokens: int = 700) -> str:
         system=SYSTEM_PROMPT,
         messages=[{"role": "user", "content": prompt}],
     )
-    return message.content[0].text.strip()
+    text = "".join(getattr(b, "text", "") or "" for b in (message.content or [])).strip()
+    if not text:
+        logger.warning("AI anthropic: пустой ответ (stop_reason=%s)", getattr(message, "stop_reason", None))
+    return text
 
 
 def _chat_routerai(prompt: str, max_tokens: int = 700) -> str:
@@ -79,7 +114,7 @@ def _chat_routerai(prompt: str, max_tokens: int = 700) -> str:
         max_tokens=max_tokens,
         temperature=0.4,
     )
-    return response.choices[0].message.content.strip()
+    return _completion_text(response, "routerai")
 
 
 def _active_model_id(provider: str) -> str:
@@ -669,6 +704,14 @@ def generate_risk_score(application: dict) -> dict:
     # Ответ на русском «съедает» много токенов: при лимите 1000 JSON обрезался,
     # и последнее поле (commentary) терялось — в интерфейсе было «AI недоступен».
     text = _strip_fences(_chat(prompt, max_tokens=2500, extra_terms=risk_terms))
+    if not text:
+        # Пустой ответ (обрезан/отфильтрован у провайдера) — одна повторная попытка
+        # с большим лимитом, потом честная ошибка вместо оценки «по умолчанию».
+        text = _strip_fences(_chat(prompt, max_tokens=4000, extra_terms=risk_terms))
+    if not text:
+        raise AIEmptyResponse(
+            "Модель вернула пустой ответ. Попробуйте пересчитать или выберите другую модель в Настройках."
+        )
     data = _loads_lenient(text)
     if data is not None:
         return _normalize_risk_score(data)

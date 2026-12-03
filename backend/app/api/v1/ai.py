@@ -85,7 +85,12 @@ def generate_risks(req: RisksRequest, _=Depends(get_current_user)) -> dict:
 @router.post("/generate-risk-score")
 def generate_risk_score(req: RiskScoreRequest, _=Depends(get_current_user)) -> dict:
     _check_api_key()
-    return ai_service.generate_risk_score(application=req.application)
+    try:
+        return ai_service.generate_risk_score(application=req.application)
+    except ai_service.AIEmptyResponse as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Ошибка AI-провайдера: {type(exc).__name__}: {exc}")
 
 
 @router.post("/analyze")
