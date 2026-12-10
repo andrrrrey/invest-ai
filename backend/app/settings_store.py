@@ -460,7 +460,36 @@ def get_mcp_http_tokens() -> dict:
     ``MCP_HTTP_TOKENS`` — списком через запятую: ``имя=токен`` (в аудит
     пишется ``svc:имя``) или просто ``токен`` (имя ``client1``, ``client2``…).
     """
-    raw = os.getenv("MCP_HTTP_TOKENS") or ""
+    return parse_service_tokens(os.getenv("MCP_HTTP_TOKENS") or "")
+
+
+def get_bi_api_tokens() -> dict:
+    """СЛУЖЕБНЫЕ токены BI API (``/api/v1/bi/*``, выгрузка для Superset):
+    ``{имя_клиента: токен}``. Задаются ТОЛЬКО переменной окружения
+    ``BI_API_TOKENS`` в том же формате, что ``MCP_HTTP_TOKENS``. Пусто —
+    BI API выключен."""
+    return parse_service_tokens(os.getenv("BI_API_TOKENS") or "")
+
+
+def is_bi_anonymize_enabled() -> bool:
+    """Обезличивать ли ФИО в BI-выгрузке (``BI_ANONYMIZE``, по умолчанию нет)."""
+    return (os.getenv("BI_ANONYMIZE") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def match_service_token(token, tokens: dict):
+    """Имя клиента по токену (сравнение за постоянное время) или ``None``."""
+    import hmac
+    if not token:
+        return None
+    found = None
+    for name, expected in tokens.items():
+        if hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
+            found = name
+    return found
+
+
+def parse_service_tokens(raw: str) -> dict:
+    """Разобрать ``имя=токен,токен2`` в ``{имя: токен}`` (без имени — ``clientN``)."""
     tokens: dict = {}
     for i, item in enumerate(raw.split(","), start=1):
         item = item.strip()

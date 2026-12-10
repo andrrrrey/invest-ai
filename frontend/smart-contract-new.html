@@ -167,10 +167,10 @@
             <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:flex-end">
                 <span class="status-pill pill-coin" x-show="!isLeadership"><i class="fas fa-coins"></i> Смарт-контракт</span>
                 <span class="status-pill" x-show="isLeadership" style="background:#FBECCB;color:#8A6D00"><i class="fas fa-crown"></i> Лидерский контракт</span>
-                <span class="draft-saved" x-show="draftSavedAt" x-text="'Черновик сохранён в ' + draftSavedAt"></span>
+                <span class="draft-saved" x-show="draftSavedAt" x-text="(keepStatus ? 'Изменения сохранены в ' : 'Черновик сохранён в ') + draftSavedAt"></span>
                 <button class="btn btn-outline" @click="saveDraft()" :disabled="savingDraft || submitted" title="Сохранить и вернуться позже">
                     <i class="fas" :class="savingDraft ? 'fa-spinner fa-spin' : 'fa-floppy-disk'"></i>
-                    <span x-text="savingDraft ? 'Сохранение…' : 'Сохранить черновик'"></span>
+                    <span x-text="savingDraft ? 'Сохранение…' : (keepStatus ? 'Сохранить изменения' : 'Сохранить черновик')"></span>
                 </button>
                 <button class="btn btn-outline" x-show="projectId" @click="saveDraft().then(ok => ok && (window.location.href = '/smart-contract?id=' + projectId))" :disabled="savingDraft || submitted">
                     <i class="fas fa-right-from-bracket"></i> Сохранить и выйти
@@ -180,6 +180,11 @@
         <template x-if="draftError">
             <div style="background:#FFF0EF;border:1.5px solid var(--danger);border-radius:12px;padding:10px 16px;margin-bottom:14px;color:var(--danger);font-size:13px;font-weight:600">
                 <i class="fas fa-exclamation-circle"></i> <span x-text="draftError"></span>
+            </div>
+        </template>
+        <template x-if="keepStatus">
+            <div style="background:#FFF8E6;border:1.5px solid #F5B400;border-radius:12px;padding:10px 16px;margin-bottom:14px;color:#8A6D00;font-size:13px;font-weight:600">
+                <i class="fas fa-circle-info"></i> <span x-text="editNotice"></span>
             </div>
         </template>
 
@@ -996,11 +1001,14 @@
                 <div class="footer-right">
                     <button class="btn btn-primary" @click="submitContract()" :disabled="submitted"
                         style="background: submitted ? '#34C759' : 'var(--accent)'">
-                        <template x-if="!submitted">
+                        <template x-if="!submitted && keepStatus">
+                            <span><i class="fas fa-floppy-disk"></i> Сохранить изменения</span>
+                        </template>
+                        <template x-if="!submitted && !keepStatus">
                             <span><i class="fas fa-paper-plane"></i> Отправить на согласование</span>
                         </template>
                         <template x-if="submitted">
-                            <span><i class="fas fa-check"></i> Отправлено!</span>
+                            <span><i class="fas fa-check"></i> <span x-text="keepStatus ? 'Сохранено!' : 'Отправлено!'"></span></span>
                         </template>
                     </button>
                 </div>
@@ -1093,6 +1101,9 @@ function scWizard() {
         approvalRoles: [],
         currentUserId: getUserId(),
         projectId: null,
+        // Правка без смены статуса: на согласовании (менеджер/CFO) или после решения (CFO)
+        keepStatus: false,
+        editNotice: '',
         savingDraft: false,
         draftSavedAt: '',
         draftError: '',
@@ -1159,7 +1170,16 @@ function scWizard() {
                 const res = await authFetch('/api/v1/projects/' + id);
                 if (!res.ok) { this.draftError = 'Контракт не найден или нет доступа'; return; }
                 const p = await res.json();
-                if (!['draft', 'rework_needed'].includes(p.status || 'draft')) {
+                const st = p.status || 'draft';
+                // На согласовании контракт правят менеджер и CFO (маршрут продолжается);
+                // согласованный/отклонённый — только CFO. Статус при сохранении не меняется.
+                const role = getUserRole();
+                this.keepStatus = (st === 'pending_approval' && ['manager', 'cfo'].includes(role))
+                    || (['approved', 'rejected'].includes(st) && role === 'cfo');
+                this.editNotice = st === 'pending_approval'
+                    ? 'Контракт на согласовании — изменения увидят согласующие, маршрут продолжится с текущего этапа.'
+                    : `Контракт ${st === 'approved' ? 'согласован' : 'отклонён'} — изменения без повторного согласования, они попадут в историю и аудит, автор получит уведомление.`;
+                if (!['draft', 'rework_needed'].includes(st) && !this.keepStatus) {
                     // Редактировать можно только черновик или контракт на доработке
                     window.location.href = '/smart-contract?id=' + p.id;
                     return;
@@ -1734,6 +1754,12 @@ function scWizard() {
             // на согласование через общий сервис статусов (уведомления, маршрут).
             const saved = await this.saveDraft({ silent: true });
             if (!saved) { this.submitError = this.draftError; return; }
+            if (this.keepStatus) {
+                // Контракт на согласовании или уже решён: только сохраняем, статус не меняем.
+                this.submitted = true;
+                window.location.href = '/smart-contract?id=' + this.projectId;
+                return;
+            }
             try {
                 const res = await authFetch(`/api/v1/projects/${this.projectId}/status`, {
                     method: 'PATCH',

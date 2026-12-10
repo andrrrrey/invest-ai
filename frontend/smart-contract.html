@@ -930,7 +930,12 @@ function scView() {
             return r === 'cfo' || r === 'manager' || (r === 'owner' && (this.contract.userId === me || this.contract.createdById === me));
         },
         get canEditContract() {
-            return this.projectId && this.canEditDraft && ['draft', 'rework_needed'].includes(this.contract.status);
+            if (!this.projectId || !this.canEditDraft) return false;
+            if (['draft', 'rework_needed'].includes(this.contract.status)) return true;
+            // На согласовании контракт правят менеджер и CFO — маршрут продолжается.
+            if (this.contract.status === 'pending_approval') return ['manager', 'cfo'].includes(getUserRole());
+            // Согласованный/отклонённый — только CFO (с записью в историю и аудит).
+            return ['approved', 'rejected'].includes(this.contract.status) && getUserRole() === 'cfo';
         },
         // Выполнение этапа подтверждают куратор / CFO / менеджер
         get canVerify() { return this.canApprove; },

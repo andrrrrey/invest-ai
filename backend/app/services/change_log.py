@@ -22,7 +22,7 @@ _SCD_FIELDS = {
     "shortDescription": "Краткое описание",
     "businessEffect": "Бизнес-эффект",
     "curator": "Куратор",
-    "customerName": "Заказчик",
+    "customerName": "Заказчик(и)",
     "deadline": "Дедлайн",
     "startDate": "Дата начала",
     "contractType": "Формат",
@@ -82,19 +82,26 @@ def snapshot(project: Project) -> dict:
     return snap
 
 
-def record_diff(db: Session, project: Project, before: dict, user_id: Optional[int]) -> int:
-    """Записать изменения между снимком ``before`` и текущим состоянием."""
-    count = 0
+def diff(project: Project, before: dict) -> list:
+    """Изменения между снимком ``before`` и текущим состоянием:
+    ``[(поле, подпись, было, стало), ...]``."""
+    out = []
     for field, label in _TOP_FIELDS.items():
         old, new = before.get(field), getattr(project, field)
         if _norm(old or None) != _norm(new or None):
-            log(db, project.id, user_id, field, label, old, new)
-            count += 1
+            out.append((field, label, old, new))
     old_scd = before.get("smart_contract_data") or {}
     new_scd = project.smart_contract_data or {}
     for key, label in _SCD_FIELDS.items():
         old, new = old_scd.get(key), new_scd.get(key)
         if _norm(old if old not in ("", []) else None) != _norm(new if new not in ("", []) else None):
-            log(db, project.id, user_id, f"smart_contract_data.{key}", label, old, new)
-            count += 1
-    return count
+            out.append((f"smart_contract_data.{key}", label, old, new))
+    return out
+
+
+def record_diff(db: Session, project: Project, before: dict, user_id: Optional[int]) -> int:
+    """Записать изменения между снимком ``before`` и текущим состоянием."""
+    changes = diff(project, before)
+    for field, label, old, new in changes:
+        log(db, project.id, user_id, field, label, old, new)
+    return len(changes)

@@ -207,6 +207,89 @@ def start_route(db: Session, project: Project, route: str, actor: User,
     return steps
 
 
+def sync_customers(db: Session, project: Project, actor: User, route: str = "contract") -> bool:
+    """Привести этапы «заказчик» текущего цикла к составу заказчиков контракта.
+
+    Вызывается, когда контракт изменили во время согласования (менеджер/CFO).
+    Маршрут не перезапускается:
+
+    * решения, уже принятые по этапам, остаются в силе;
+    * открытые этапы снятых заказчиков отменяются;
+    * новые заказчики добавляются в очередь сразу после этапов заказчиков;
+      если этап заказчиков уже пройден — встают перед текущим активным этапом;
+    * активным всегда становится первый открытый этап; его согласующий
+      получает уведомление.
+
+    Возвращает ``True``, если маршрут изменился.
+    """
+    steps = steps_of(db, project.id, route)
+    if not any(s.status in OPEN_STATUSES for s in steps):
+        return False  # маршрут не идёт — синхронизировать нечего
+    wanted = [u.id for u in resolve_customers(db, project)]
+    if not wanted:
+        raise HTTPException(
+            status_code=400,
+            detail="У контракта на согласовании должен остаться хотя бы один заказчик "
+                   "(выберите заказчика в контракте).",
+        )
+
+    changed = False
+    for s in steps:
+        if s.role_key == "customer" and s.status in OPEN_STATUSES and s.assignee_id not in wanted:
+            s.status = "cancelled"
+            changed = True
+    present = {s.assignee_id for s in steps if s.role_key == "customer" and s.status != "cancelled"}
+    new_ids = [uid for uid in wanted if uid not in present]
+
+    ordered = list(steps)
+    if new_ids:
+        cust_idx = [i for i, s in enumerate(ordered) if s.role_key == "customer"]
+        insert_at = (cust_idx[-1] + 1) if cust_idx else 1
+        first_open = next((i for i, s in enumerate(ordered) if s.status in OPEN_STATUSES), len(ordered))
+        insert_at = max(insert_at, first_open)
+        cycle = steps[0].cycle if steps else current_cycle(db, project.id, route) or 1
+        new_steps = [
+            ApprovalStep(project_id=project.id, route=route, cycle=cycle, order_index=0,
+                         role_key="customer", assignee_id=uid, status="waiting")
+            for uid in new_ids
+        ]
+        for st in new_steps:
+            db.add(st)
+        ordered[insert_at:insert_at] = new_steps
+        changed = True
+    for idx, s in enumerate(ordered):
+        s.order_index = idx
+
+    # Активен ровно первый открытый этап.
+    newly_active = None
+    first = next((s for s in ordered if s.status in OPEN_STATUSES), None)
+    for s in ordered:
+        if s.status not in OPEN_STATUSES:
+            continue
+        if s is first:
+            if s.status != "active":
+                s.status = "active"
+                s.sent_at = _now()
+                newly_active = s
+                changed = True
+        elif s.status == "active":
+            s.status = "waiting"
+            s.sent_at = None
+            changed = True
+    if not changed:
+        return False
+    db.commit()
+    audit_service.log_event(
+        action=f"route.{route}.customers_synced", actor_type="user", actor_id=str(actor.id),
+        target_type="project", target_id=str(project.id),
+        meta={"added": new_ids, "cycle": ordered[0].cycle if ordered else None}, db=db,
+    )
+    db.commit()
+    if newly_active is not None:
+        _notify_step(db, project, newly_active, actor)
+    return True
+
+
 def _step_title(project: Project, step: ApprovalStep) -> str:
     label = approval_roles.ROLE_LABELS.get(step.role_key, step.role_key)
     what = "Проект приказа" if step.route == "order" else links.label_for(project)
@@ -219,12 +302,15 @@ def _notify_step(db: Session, project: Project, step: ApprovalStep, sender: Opti
     if assignee is None:
         return
     hint = STEP_HINTS.get((step.route, step.role_key), "")
-    total = len(steps_of(db, project.id, step.route, step.cycle)) or len(route_roles(project, step.route))
-    lines = [f"Этап {step.order_index + 1} из {total}: {hint}."]
+    # Отменённые этапы (снятый с маршрута заказчик) в нумерации не участвуют.
+    live = [s for s in steps_of(db, project.id, step.route, step.cycle) if s.status != "cancelled"]
+    total = len(live) or len(route_roles(project, step.route))
+    pos = next((i for i, s in enumerate(live) if s.id == step.id), step.order_index)
+    lines = [f"Этап {pos + 1} из {total}: {hint}."]
     if sender is not None:
         lines.append(f"Отправил(а): {sender.full_name}.")
-    if step.order_index > 0:
-        prev = steps_of(db, project.id, step.route, step.cycle)[step.order_index - 1]
+    if 0 < pos < len(live):
+        prev = live[pos - 1]
         if prev.comment:
             lines.append(f"Комментарий предыдущего согласующего: {prev.comment}")
     if reminder:

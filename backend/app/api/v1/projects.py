@@ -287,7 +287,42 @@ def update_project(
             ),
         )
 
+    contract_status = project.status or "draft"
+    # Согласованный/отклонённый контракт правит только CFO (с записью в
+    # историю и аудит) — иначе условия меняются в обход согласующих.
+    decided = is_contract and contract_status in ("approved", "rejected")
+    if decided and current_user.role != "cfo":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Согласованный или отклонённый контракт может изменять только CFO",
+        )
+    # На согласовании контракт правят только менеджер и CFO (маршрут продолжается).
+    on_approval = is_contract and contract_status == "pending_approval"
+    if on_approval and current_user.role not in ("manager", "cfo"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Контракт на согласовании могут изменять только менеджер и CFO",
+        )
+
     update_data = data.model_dump(exclude_unset=True)
+    if (on_approval or decided) and isinstance(update_data.get("smart_contract_data"), dict):
+        # Мастер присылает не все ключи: служебные поля, проставленные на
+        # маршруте и при исполнении (курс казначея, статусы и отчёты этапов,
+        # отметки о выплатах), сохраняем.
+        update_data["smart_contract_data"] = _merge_contract_data(
+            project.smart_contract_data or {}, update_data["smart_contract_data"]
+        )
+    if on_approval and "smart_contract_data" in update_data:
+        # Проверяем заранее, чтобы не сохранить контракт без заказчиков.
+        from types import SimpleNamespace
+        from ...services import route_service
+        probe = SimpleNamespace(smart_contract_data=update_data["smart_contract_data"] or {})
+        if not route_service.resolve_customers(db, probe):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="У контракта на согласовании должен остаться хотя бы один заказчик "
+                       "(выберите заказчика в контракте).",
+            )
     # Never allow changing the ownership via update
     update_data.pop("user_id", None)
     new_owner_id = update_data.pop("owner_user_id", None)
@@ -297,7 +332,7 @@ def update_project(
         is_contract
         and new_owner_id is not None
         and new_owner_id != project.user_id
-        and (project.status or "draft") in ("draft", "rework_needed")
+        and (contract_status in ("draft", "rework_needed") or on_approval or decided)
     ):
         new_owner = _active_user_or_400(db, new_owner_id)
         project.user_id = new_owner.id
@@ -322,14 +357,109 @@ def update_project(
         setattr(project, field, value)
 
     _recalc_and_save(project, db)
+    changes = []
     if before is not None:
-        change_log.record_diff(db, project, before, current_user.id)
+        changes = change_log.diff(project, before)
+        for field, label, old, new in changes:
+            change_log.log(db, project.id, current_user.id, field, label, old, new)
     db.commit()
     db.refresh(project)
     if new_owner is not None:
         from ...services.contract_notifications import notify_assigned_responsible
         notify_assigned_responsible(db, project, current_user, new_owner)
+    if on_approval:
+        _after_edit_on_approval(db, project, current_user, changes)
+        db.refresh(project)
+    elif decided and changes:
+        _after_edit_after_decision(db, project, current_user, changes)
     return project
+
+
+def _merge_items(old_items, new_items) -> list:
+    """Сохранить в элементах списка (этапы, участники) ключи, которых нет в
+    новом варианте. Пара ищется по названию, иначе — по позиции."""
+    if not isinstance(old_items, list) or not isinstance(new_items, list):
+        return new_items
+    old_dicts = [o for o in old_items if isinstance(o, dict)]
+    by_name = {}
+    for o in old_dicts:
+        by_name.setdefault(o.get("name"), o)
+    used = set()
+    out = []
+    for i, n in enumerate(new_items):
+        if not isinstance(n, dict):
+            out.append(n)
+            continue
+        old = by_name.get(n.get("name")) if n.get("name") else None
+        if old is None or id(old) in used:
+            old = old_dicts[i] if i < len(old_dicts) and id(old_dicts[i]) not in used else None
+        if old is not None:
+            used.add(id(old))
+            n = {**old, **n}
+        out.append(n)
+    return out
+
+
+def _merge_contract_data(old: dict, new: dict) -> dict:
+    merged = {**old, **new}
+    for key in ("milestones", "team"):
+        if key in new:
+            merged[key] = _merge_items(old.get(key), new.get(key))
+    return merged
+
+
+def _after_edit_after_decision(db: Session, project: Project, actor: User, changes: list) -> None:
+    """CFO изменил согласованный/отклонённый контракт: аудит и уведомление
+    автору и ответственному (история изменений уже записана)."""
+    from ...services import audit_service
+    from ...services.contract_notifications import notify_user
+
+    audit_service.log_event(
+        action="contract.edited_after_decision", actor_type="user", actor_id=str(actor.id),
+        target_type="project", target_id=str(project.id),
+        meta={"status": project.status, "fields": [f for f, *_ in changes]}, db=db,
+    )
+    db.commit()
+    state = "согласованный" if project.status == "approved" else "отклонённый"
+    title = f"CFO изменил {state} контракт «{project.name or 'без названия'}»"
+    message = f"{actor.full_name} изменил(а): {', '.join(label for _, label, _, _ in changes)}."
+    recipients = {project.created_by_id, project.user_id} - {None, actor.id}
+    for uid in recipients:
+        notify_user(db, db.get(User, uid), project=project, title=title, message=message)
+
+
+def _after_edit_on_approval(db: Session, project: Project, actor: User, changes: list) -> None:
+    """Контракт изменён во время согласования: маршрут продолжается,
+    заказчики в маршруте синхронизируются, событие — в аудит, автор и
+    текущий согласующий получают уведомление."""
+    from ...services import audit_service, route_service
+    from ...services.contract_notifications import notify_user
+
+    # Сверяем по id (имя заказчика могло не измениться) — без изменений ничего не делает.
+    synced = route_service.sync_customers(db, project, actor)
+    if not changes and not synced:
+        return
+    labels = [label for _, label, _, _ in changes] or ["состав заказчиков"]
+    audit_service.log_event(
+        action="contract.edited_on_approval", actor_type="user", actor_id=str(actor.id),
+        target_type="project", target_id=str(project.id),
+        meta={"fields": [f for f, *_ in changes]}, db=db,
+    )
+    db.commit()
+    title = f"Контракт «{project.name or 'без названия'}» изменён на этапе согласования"
+    message = (f"{actor.full_name} изменил(а): {', '.join(labels)}. "
+               "Согласование продолжается с текущего этапа.")
+    recipients = {}
+    active = route_service.active_step(db, project.id, "contract")
+    if active is not None and active.assignee_id:
+        recipients[active.assignee_id] = None
+    author_id = project.created_by_id or project.user_id
+    if author_id:
+        recipients[author_id] = None
+    recipients.pop(actor.id, None)
+    for uid in recipients:
+        notify_user(db, db.get(User, uid), project=project, title=title,
+                    message=message, anchor="approval")
 
 
 @router.patch("/{project_id}/status", response_model=ProjectRead)
