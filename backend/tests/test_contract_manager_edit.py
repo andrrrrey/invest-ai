@@ -153,12 +153,62 @@ def test_treasurer_rate_kept_when_wizard_omits_flags(monkeypatch):
     assert scd["navRate"] == 25.0 and scd["navRateManual"] is True
 
 
-def test_approved_contract_not_editable(monkeypatch):
-    customer = mk_user("owner")
-    roles, author, pid = _submitted_contract(monkeypatch, [customer])
+def _approve_all(roles, customer, author, pid):
     for st in _route(author, pid)["steps"]:
         uid = {"cb": roles["cb"], "customer": customer, "treasurer": roles["treasurer"], "cfo": roles["cfo"]}[st["role"]]
         assert _decide(uid, pid, st["id"]).status_code == 200
     assert get_project(pid).status == "approved"
+
+
+def test_approved_contract_editable_only_by_cfo(monkeypatch):
+    customer = mk_user("owner")
+    roles, author, pid = _submitted_contract(monkeypatch, [customer])
+    _approve_all(roles, customer, author, pid)
     assert _put(mk_user("manager"), pid, _scd([customer]), name="X").status_code == 403
-    assert _put(mk_user("cfo"), pid, _scd([customer]), name="X").status_code == 403
+    assert _put(author, pid, _scd([customer]), name="X").status_code == 403
+
+    # Исполнение уже идёт: статус и отчёт по этапу, отметка о выплате участнику.
+    s = SessionLocal()
+    try:
+        from app.models.project import Project
+        p = s.get(Project, pid)
+        scd = dict(p.smart_contract_data)
+        scd["milestones"] = [{**scd["milestones"][0], "status": "achieved", "report": "готово"}]
+        scd["team"] = [{**scd["team"][0], "paid": True}]
+        p.smart_contract_data = scd
+        s.commit()
+    finally:
+        s.close()
+
+    cfo = mk_user("cfo")
+    new_scd = _scd([customer], team=[{"name": "А", "coins": 60}, {"name": "Б", "coins": 40}])
+    r = _put(cfo, pid, new_scd)
+    assert r.status_code == 200, r.text
+    p = get_project(pid)
+    assert p.status == "approved"
+    team = p.smart_contract_data["team"]
+    assert [t["name"] for t in team] == ["А", "Б"] and team[0]["paid"] is True and "paid" not in team[1]
+    ms = p.smart_contract_data["milestones"][0]
+    assert ms["status"] == "achieved" and ms["report"] == "готово"
+
+    s = SessionLocal()
+    try:
+        assert s.query(ProjectChange).filter_by(project_id=pid, field="smart_contract_data.team").count() == 1
+        assert s.query(AuditLog).filter_by(action="contract.edited_after_decision", target_id=str(pid)).count() == 1
+        assert s.query(Notification).filter(Notification.project_id == pid, Notification.user_id == author,
+                                            Notification.title.contains("CFO изменил")).count() == 1
+    finally:
+        s.close()
+
+
+def test_rejected_contract_editable_only_by_cfo(monkeypatch):
+    customer = mk_user("owner")
+    _, author, pid = _submitted_contract(monkeypatch, [customer])
+    cfo = mk_user("cfo")
+    r = client.patch(f"/api/v1/projects/{pid}/status", headers=auth(cfo),
+                     json={"status": "rejected", "comment": "нет бюджета"})
+    assert r.status_code == 200
+    assert _put(mk_user("manager"), pid, _scd([customer]), name="X").status_code == 403
+    assert _put(cfo, pid, _scd([customer]), name="Переименован").status_code == 200
+    p = get_project(pid)
+    assert p.status == "rejected" and p.name == "Переименован"
