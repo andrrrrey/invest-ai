@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import contextlib
-import hmac
 import json
 import logging
 from typing import Optional
@@ -69,13 +68,7 @@ def _bearer_token(scope) -> Optional[str]:
 
 def authenticate(token: Optional[str], tokens: dict) -> Optional[str]:
     """Вернуть имя клиента по токену (сравнение за постоянное время)."""
-    if not token:
-        return None
-    found = None
-    for name, expected in tokens.items():
-        if hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
-            found = name
-    return found
+    return settings_store.match_service_token(token, tokens)
 
 
 def _user_client(raw: Optional[str]) -> Optional[str]:
