@@ -290,15 +290,18 @@ def update_project(
     contract_status = project.status or "draft"
     # Согласованный/отклонённый контракт правит только CFO (с записью в
     # историю и аудит) — иначе условия меняются в обход согласующих.
+    # «Менеджер плюс» правит контракт на любом этапе (с историей и аудитом).
+    from ...services.approval_roles import is_manager_plus
+    manager_plus = is_contract and is_manager_plus(db, current_user)
     decided = is_contract and contract_status in ("approved", "rejected")
-    if decided and current_user.role != "cfo":
+    if decided and current_user.role != "cfo" and not manager_plus:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Согласованный или отклонённый контракт может изменять только CFO",
+            detail="Согласованный или отклонённый контракт может изменять только CFO или «Менеджер плюс»",
         )
     # На согласовании контракт правят только менеджер и CFO (маршрут продолжается).
     on_approval = is_contract and contract_status == "pending_approval"
-    if on_approval and current_user.role not in ("manager", "cfo"):
+    if on_approval and current_user.role not in ("manager", "cfo") and not manager_plus:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Контракт на согласовании могут изменять только менеджер и CFO",
@@ -409,8 +412,9 @@ def _merge_contract_data(old: dict, new: dict) -> dict:
 
 
 def _after_edit_after_decision(db: Session, project: Project, actor: User, changes: list) -> None:
-    """CFO изменил согласованный/отклонённый контракт: аудит и уведомление
-    автору и ответственному (история изменений уже записана)."""
+    """CFO или «Менеджер плюс» изменил согласованный/отклонённый контракт:
+    аудит и уведомление автору, ответственному и согласовавшим (история
+    изменений уже записана)."""
     from ...services import audit_service
     from ...services.contract_notifications import notify_user
 
@@ -421,9 +425,12 @@ def _after_edit_after_decision(db: Session, project: Project, actor: User, chang
     )
     db.commit()
     state = "согласованный" if project.status == "approved" else "отклонённый"
-    title = f"CFO изменил {state} контракт «{project.name or 'без названия'}»"
+    who = "CFO" if actor.role == "cfo" else "Менеджер плюс"
+    title = f"{who} изменил {state} контракт «{project.name or 'без названия'}»"
     message = f"{actor.full_name} изменил(а): {', '.join(label for _, label, _, _ in changes)}."
-    recipients = {project.created_by_id, project.user_id} - {None, actor.id}
+    from ...services import route_service
+    recipients = ({project.created_by_id, project.user_id}
+                  | set(route_service.approved_assignee_ids(db, project.id, "contract"))) - {None, actor.id}
     for uid in recipients:
         notify_user(db, db.get(User, uid), project=project, title=title, message=message)
 
@@ -448,11 +455,15 @@ def _after_edit_on_approval(db: Session, project: Project, actor: User, changes:
     db.commit()
     title = f"Контракт «{project.name or 'без названия'}» изменён на этапе согласования"
     message = (f"{actor.full_name} изменил(а): {', '.join(labels)}. "
-               "Согласование продолжается с текущего этапа.")
+               "Согласование продолжается, уже принятые решения сохраняются.")
+    # Веерный маршрут: уведомляем всех, кто ещё решает, и тех, кто уже
+    # согласовал (их решение остаётся в силе — пусть видят, что изменилось).
     recipients = {}
-    active = route_service.active_step(db, project.id, "contract")
-    if active is not None and active.assignee_id:
-        recipients[active.assignee_id] = None
+    for st in route_service.active_steps(db, project.id, "contract"):
+        if st.assignee_id:
+            recipients[st.assignee_id] = None
+    for uid in route_service.approved_assignee_ids(db, project.id, "contract"):
+        recipients[uid] = None
     author_id = project.created_by_id or project.user_id
     if author_id:
         recipients[author_id] = None

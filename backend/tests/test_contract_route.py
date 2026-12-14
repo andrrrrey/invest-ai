@@ -34,7 +34,7 @@ def _decide(uid, pid, step_id, decision="approve", **extra):
                        headers=auth(uid), json={"decision": decision, **extra})
 
 
-def test_sequential_route_to_approval(monkeypatch):
+def test_parallel_route_to_approval(monkeypatch):
     monkeypatch.setattr(mattermost_service, "is_configured", lambda: False)
     roles = setup_route_roles()
     author, customer = mk_user("owner"), mk_user("manager", full_name="Заказчиков Иван")
@@ -42,33 +42,38 @@ def test_sequential_route_to_approval(monkeypatch):
     assert _submit(author, pid).status_code == 200
 
     state = _route(author, pid)
-    assert state["state"] == "in_progress"
+    assert state["state"] == "in_progress" and state["parallel"] is True
     assert [s["role"] for s in state["steps"]] == ["cb", "customer", "treasurer", "cfo"]
-    assert [s["status"] for s in state["steps"]] == ["active", "waiting", "waiting", "waiting"]
+    # Веерное согласование: все этапы активны сразу.
+    assert [s["status"] for s in state["steps"]] == ["active"] * 4
+    assert len(state["pending"]) == 4
     assert state["steps"][1]["assignee"] == "Заказчиков Иван"
     steps = {s["role"]: s["id"] for s in state["steps"]}
 
-    # Следующий согласующий не может решить, пока очередь не дошла.
-    assert _decide(customer, pid, steps["customer"]).status_code == 409
-    # Посторонний не может решать за C&B.
-    assert _decide(customer, pid, steps["cb"]).status_code == 403
-
-    assert _decide(roles["cb"], pid, steps["cb"], comment="ок").status_code == 200
-    # Уведомление заказчику пришло только сейчас.
+    # Уведомление получили все согласующие сразу.
     s = SessionLocal()
     try:
-        assert s.query(Notification).filter_by(user_id=customer, project_id=pid).count() == 1
+        for uid in (customer, roles["cb"], roles["treasurer"], roles["cfo"]):
+            assert s.query(Notification).filter_by(user_id=uid, project_id=pid).count() == 1
     finally:
         s.close()
+
+    # Посторонний не может решать за C&B.
+    assert _decide(customer, pid, steps["cb"]).status_code == 403
+    # Порядок решений любой: заказчик раньше C&B.
     assert _decide(customer, pid, steps["customer"]).status_code == 200
     # Казначей фиксирует курс — Coin пересчитываются.
     assert _decide(roles["treasurer"], pid, steps["treasurer"], nav_rate=25.0).status_code == 200
     scd = get_project(pid).smart_contract_data
     assert scd["navRate"] == 25.0 and scd["navRateManual"] is True
     assert scd["milestones"][0]["coins"] == 40
-    assert get_project(pid).status == "pending_approval"
-
     r = _decide(roles["cfo"], pid, steps["cfo"])
+    assert r.status_code == 200 and r.json()["state"] == "in_progress"
+    assert get_project(pid).status == "pending_approval"
+    # Повторное решение по уже решённому этапу не принимается.
+    assert _decide(customer, pid, steps["customer"]).status_code == 409
+
+    r = _decide(roles["cb"], pid, steps["cb"], comment="ок")
     assert r.status_code == 200 and r.json()["state"] == "approved"
     assert get_project(pid).status == "approved"
 
@@ -77,14 +82,15 @@ def test_sequential_route_to_approval(monkeypatch):
     assert {"route_sent", "route_approved", "status", "change"} <= kinds
 
 
-def test_rework_closes_cycle_and_resubmit_starts_new(monkeypatch):
+def test_rework_keeps_approvals_and_resubmit_asks_only_rest(monkeypatch):
     monkeypatch.setattr(mattermost_service, "is_configured", lambda: False)
     roles = setup_route_roles()
     author, customer = mk_user("owner"), mk_user("manager")
     pid = _contract(author, customer)
     _submit(author, pid)
     steps = {s["role"]: s["id"] for s in _route(author, pid)["steps"]}
-    _decide(roles["cb"], pid, steps["cb"])
+    assert _decide(roles["cb"], pid, steps["cb"]).status_code == 200
+    assert _decide(roles["cfo"], pid, steps["cfo"]).status_code == 200
     # Возврат без комментария не принимается.
     assert _decide(customer, pid, steps["customer"], decision="rework").status_code == 400
     assert _decide(customer, pid, steps["customer"], decision="rework", comment="Уточнить KPI").status_code == 200
@@ -93,14 +99,51 @@ def test_rework_closes_cycle_and_resubmit_starts_new(monkeypatch):
     assert p.status_history[-1]["comment"] == "Уточнить KPI"
     state = _route(author, pid)
     assert state["state"] == "rework"
-    assert [s["status"] for s in state["steps"]] == ["approved", "rework", "cancelled", "cancelled"]
+    assert [s["status"] for s in state["steps"]] == ["approved", "rework", "cancelled", "approved"]
 
-    # Автор исправляет и отправляет снова — новый цикл с начала маршрута.
+    # Автор исправляет и отправляет снова: C&B и CFO повторно не согласуют.
     assert client.put(f"/api/v1/projects/{pid}", headers=auth(author),
                       json={"project_type": "smart_contract", "name": "Маршрут v2"}).status_code == 200
+    s = SessionLocal()
+    try:
+        cb_before = s.query(Notification).filter_by(user_id=roles["cb"], project_id=pid).count()
+    finally:
+        s.close()
     assert _submit(author, pid).status_code == 200
     state = _route(author, pid)
-    assert state["cycle"] == 2 and state["steps"][0]["status"] == "active"
+    assert state["cycle"] == 2
+    assert [s["status"] for s in state["steps"]] == ["approved", "active", "active", "approved"]
+    s = SessionLocal()
+    try:
+        assert s.query(Notification).filter_by(user_id=roles["cb"], project_id=pid).count() == cb_before
+    finally:
+        s.close()
+    # Решение по этапу прошлого цикла не принимается.
+    assert _decide(customer, pid, steps["customer"]).status_code == 409
+
+    steps2 = {s["role"]: s["id"] for s in state["steps"]}
+    assert _decide(customer, pid, steps2["customer"]).status_code == 200
+    r = _decide(roles["treasurer"], pid, steps2["treasurer"])
+    assert r.status_code == 200 and r.json()["state"] == "approved"
+    assert get_project(pid).status == "approved"
+
+
+def test_leadership_route_is_parallel_with_bonus_manager(monkeypatch):
+    monkeypatch.setattr(mattermost_service, "is_configured", lambda: False)
+    roles = setup_route_roles()
+    author, c1, c2 = mk_user("owner"), mk_user("manager"), mk_user("manager")
+    pid = _contract(author, None, scType="leadership", customerUserIds=[c1, c2],
+                    fixedSalaryMonthly=100000, variableTotal=1000)
+    assert _submit(author, pid).status_code == 200
+    state = _route(author, pid)
+    assert [s["role"] for s in state["steps"]] == ["cb", "customer", "customer", "bonus_manager", "cfo"]
+    assert all(s["status"] == "active" for s in state["steps"])
+    for st in state["steps"]:
+        uid = {"cb": roles["cb"], "bonus_manager": roles["bonus_manager"], "cfo": roles["cfo"]}.get(st["role"])
+        if st["role"] == "customer":
+            uid = c1 if st["assignee_id"] == c1 else c2
+        assert _decide(uid, pid, st["id"]).status_code == 200
+    assert get_project(pid).status == "approved"
 
 
 def test_submit_requires_assigned_approvers(monkeypatch):
@@ -151,7 +194,7 @@ def test_mattermost_button_decides_step(monkeypatch):
     finally:
         s.close()
     assert "согласовано" in res["update"]["message"]
-    assert _route(author, pid)["steps"][1]["status"] == "active"
+    assert _route(author, pid)["steps"][0]["status"] == "approved"
 
 
 def test_overdue_reminder(monkeypatch):

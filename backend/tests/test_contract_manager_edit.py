@@ -62,10 +62,10 @@ def test_manager_edits_team_and_curator_route_continues(monkeypatch):
     assert p.status == "pending_approval"
     assert p.smart_contract_data["curatorUserId"] == curator
     assert len(p.smart_contract_data["team"]) == 2
-    # Маршрут не перезапущен: C&B согласовал, активен заказчик.
+    # Маршрут не перезапущен: согласование C&B сохранено, остальные решают.
     state = _route(author, pid)
     assert state["cycle"] == 1
-    assert [s["status"] for s in state["steps"]] == ["approved", "active", "waiting", "waiting"]
+    assert [s["status"] for s in state["steps"]] == ["approved", "active", "active", "active"]
 
     s = SessionLocal()
     try:
@@ -75,6 +75,9 @@ def test_manager_edits_team_and_curator_route_continues(monkeypatch):
         titles = [n.title for n in s.query(Notification).filter_by(project_id=pid, user_id=customer).all()]
         assert any("изменён на этапе согласования" in t for t in titles)
         assert s.query(Notification).filter(Notification.project_id == pid, Notification.user_id == author,
+                                            Notification.title.contains("изменён")).count() == 1
+        # Уже согласовавший C&B тоже узнаёт об изменении.
+        assert s.query(Notification).filter(Notification.project_id == pid, Notification.user_id == roles["cb"],
                                             Notification.title.contains("изменён")).count() == 1
     finally:
         s.close()
@@ -102,20 +105,20 @@ def test_replace_customer_rebuilds_route(monkeypatch):
     assert by[0][2] == "approved"
     assert ("customer", "Старый Заказчик", "cancelled") in by
     assert ("customer", "Новый Заказчик", "active") in by
-    assert [s["status"] for s in state["steps"] if s["role"] in ("treasurer", "cfo")] == ["waiting", "waiting"]
+    assert [s["status"] for s in state["steps"] if s["role"] in ("treasurer", "cfo")] == ["active", "active"]
 
     s = SessionLocal()
     try:
         assert s.query(Notification).filter_by(project_id=pid, user_id=new).count() >= 1
     finally:
         s.close()
-    # Новый заказчик согласует — маршрут идёт дальше.
-    active = next(st for st in state["steps"] if st["status"] == "active")
+    # Новый заказчик согласует — его этап закрыт, остальные ещё решают.
+    active = next(st for st in state["steps"] if st["status"] == "active" and st["role"] == "customer")
     assert _decide(new, pid, active["id"]).status_code == 200
-    assert next(st for st in _route(author, pid)["steps"] if st["status"] == "active")["role"] == "treasurer"
+    assert [st["role"] for st in _route(author, pid)["steps"] if st["status"] == "active"] == ["treasurer", "cfo"]
 
 
-def test_add_customer_after_customer_stage_goes_before_active(monkeypatch):
+def test_added_customer_gets_active_step_at_once(monkeypatch):
     first, extra = mk_user("owner"), mk_user("owner", full_name="Доп Заказчик")
     roles, author, pid = _submitted_contract(monkeypatch, [first])
     steps = {s["role"]: s["id"] for s in _route(author, pid)["steps"]}
@@ -125,7 +128,7 @@ def test_add_customer_after_customer_stage_goes_before_active(monkeypatch):
     state = _route(author, pid)
     assert [(s["role"], s["status"]) for s in state["steps"]] == [
         ("cb", "approved"), ("customer", "approved"), ("customer", "active"),
-        ("treasurer", "waiting"), ("cfo", "waiting"),
+        ("treasurer", "active"), ("cfo", "active"),
     ]
     assert state["steps"][2]["assignee"] == "Доп Заказчик"
 

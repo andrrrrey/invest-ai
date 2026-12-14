@@ -170,9 +170,11 @@ class ContractAmountsIn(BaseModel):
 
 def can_edit_amounts(db: Session, project, user: User) -> bool:
     """Суммы контракта на согласовании правят C&B (назначенный в ролях
-    согласования) и CFO как администратор."""
+    согласования) и CFO как администратор; «Менеджер плюс» — на любом этапе."""
     if (project.project_type or "") != "smart_contract":
         return False
+    if approval_roles.is_manager_plus(db, user):
+        return True
     if (project.status or "draft") != "pending_approval":
         return False
     return user.role == "cfo" or "cb" in approval_roles.roles_of(db, user)
@@ -217,7 +219,7 @@ def update_contract_amounts(
     if not can_edit_amounts(db, project, current_user):
         raise HTTPException(
             status_code=403,
-            detail="Править суммы контракта на согласовании может C&B или CFO",
+            detail="Править суммы контракта на согласовании может C&B, CFO или «Менеджер плюс»",
         )
     from ...services import change_log, audit_service
 
@@ -267,7 +269,10 @@ def update_contract_amounts(
     if leadership:
         _recalc_leadership(scd)
     project.smart_contract_data = scd
-    changed = change_log.record_diff(db, project, before, current_user.id)
+    changes = change_log.diff(project, before)
+    for field, label, old, new in changes:
+        change_log.log(db, project.id, current_user.id, field, label, old, new)
+    changed = len(changes)
     comment = (body.comment or "").strip()
     if changed and comment:
         change_log.log(db, project.id, current_user.id, "amounts_comment",
@@ -279,4 +284,11 @@ def update_contract_amounts(
             action="contract.amounts.update", actor_type="user", actor_id=str(current_user.id),
             target_type="project", target_id=str(project.id), meta={"changes": changed}, db=db,
         )
+        # Согласующие (и уже согласовавшие) видят, что суммы изменились.
+        from .projects import _after_edit_after_decision, _after_edit_on_approval
+        if project.status == "pending_approval":
+            _after_edit_on_approval(db, project, current_user, changes)
+        elif project.status in ("approved", "rejected"):
+            _after_edit_after_decision(db, project, current_user, changes)
+        db.refresh(project)
     return {"smart_contract_data": project.smart_contract_data, "changes": changed}

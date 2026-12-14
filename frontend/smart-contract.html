@@ -640,7 +640,7 @@
                     <div class="route-steps">
                         <template x-for="(st, i) in state.steps" :key="st.id || (st.role + '-' + i)">
                             <div class="route-step" :class="{ 'is-active': st.status === 'active', 'is-ok': st.status === 'approved', 'is-rework': st.status === 'rework' }">
-                                <div class="rs-num" x-text="'Этап ' + (i + 1)"></div>
+                                <div class="rs-num" x-text="(state.parallel ? 'Согласующий ' : 'Этап ') + (i + 1)"></div>
                                 <div class="rs-role" x-text="st.role_label"></div>
                                 <div class="rs-hint" x-text="st.hint"></div>
                                 <div class="rs-who"><i class="fas fa-user" style="color:#C7C7CC;margin-right:4px"></i><span x-text="st.assignee || 'не назначен'"></span></div>
@@ -651,14 +651,23 @@
                             </div>
                         </template>
                     </div>
-                    <template x-if="current">
+                    <template x-if="current && !state.parallel">
                         <p style="font-size:13px;margin-bottom:10px">
                             Сейчас на согласовании у <b x-text="current.assignee"></b> (<span x-text="current.role_label"></span>) с <span x-text="fmt(current.sent_at)"></span>.
                         </p>
                     </template>
+                    <template x-if="state.parallel && state.pending && state.pending.length">
+                        <p style="font-size:13px;margin-bottom:10px">
+                            Параллельное согласование. Ожидаем решения:
+                            <b x-text="state.pending.map(s => s.assignee + ' (' + s.role_label + ')').join(', ')"></b>.
+                        </p>
+                    </template>
                     <template x-if="canDecide">
                         <div class="route-decide">
-                            <div style="font-size:13px;font-weight:700;margin-bottom:8px">Ваше решение</div>
+                            <div style="font-size:13px;font-weight:700;margin-bottom:8px">
+                                Ваше решение
+                                <span x-show="state.parallel && current && current.assignee" style="font-weight:400;color:var(--muted)" x-text="'— этап «' + current.role_label + '» (' + current.assignee + ')'"></span>
+                            </div>
                             <template x-if="isTreasurerStep">
                                 <div style="margin-bottom:8px">
                                     <label style="font-size:12px;font-weight:700;color:#555">Курс Coin для контракта (₽ за 1 Coin) — оставьте пустым, чтобы сохранить курс на дату создания</label>
@@ -866,7 +875,12 @@ function scView() {
         amountsEdit: null,
         amountsBusy: false,
         amountsError: '',
+        get isManagerPlus() {
+            return this.approvalRolesMine.includes('manager_plus') && ['manager', 'cfo'].includes(getUserRole());
+        },
         get canEditAmounts() {
+            // «Менеджер плюс» правит суммы на любом этапе.
+            if (this.isManagerPlus) return true;
             return this.contract.status === 'pending_approval' &&
                 (getUserRole() === 'cfo' || this.approvalRolesMine.includes('cb'));
         },
@@ -932,9 +946,11 @@ function scView() {
         get canEditContract() {
             if (!this.projectId || !this.canEditDraft) return false;
             if (['draft', 'rework_needed'].includes(this.contract.status)) return true;
+            // «Менеджер плюс» правит контракт на любом этапе.
+            if (this.isManagerPlus) return true;
             // На согласовании контракт правят менеджер и CFO — маршрут продолжается.
             if (this.contract.status === 'pending_approval') return ['manager', 'cfo'].includes(getUserRole());
-            // Согласованный/отклонённый — только CFO (с записью в историю и аудит).
+            // Согласованный/отклонённый — CFO (с записью в историю и аудит).
             return ['approved', 'rejected'].includes(this.contract.status) && getUserRole() === 'cfo';
         },
         // Выполнение этапа подтверждают куратор / CFO / менеджер

@@ -81,5 +81,5 @@ def setup_route_roles() -> dict:
         "lawyer": mk_user("owner", full_name="Юристов Юрий"),
         "ceo": mk_user("ceo", full_name="Генеральный Директор"),
     }
-    settings_store.set_approval_roles(ids)
+    settings_store.set_approval_roles({**ids, "manager_plus": None})
     return ids

@@ -60,7 +60,7 @@ def check_permission(project: Project, new_status: str, actor: User, *, via_rout
         # уже проверил, что это назначенный согласующий).
         return
     if _is_contract(project) and new_status in ("approved", "rejected", "rework_needed"):
-        # Контракт согласуется по маршруту C&B → заказчик → казначей → финдиректор.
+        # Контракт согласуется по веерному маршруту (C&B, заказчик, казначей/менеджер по премии, финдиректор).
         # Решение в обход маршрута — только CFO как администратор.
         if role != "cfo":
             raise HTTPException(

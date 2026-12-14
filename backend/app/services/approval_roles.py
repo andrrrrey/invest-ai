@@ -23,10 +23,16 @@ ROLE_LABELS: Dict[str, str] = {
     "cfo": "Финансовый директор",
     "lawyer": "Юрист",
     "ceo": "CEO",
+    "manager_plus": "Менеджер плюс",
 }
 
 # Роли, назначаемые в настройках (заказчик выбирается в самом контракте).
-ASSIGNABLE_ROLES = ("cb", "treasurer", "bonus_manager", "cfo", "lawyer", "ceo")
+ASSIGNABLE_ROLES = ("cb", "treasurer", "bonus_manager", "cfo", "lawyer", "ceo", "manager_plus")
+
+# «Менеджер плюс» — не этап маршрута, а расширенные права: правка смарт- и
+# лидерских контрактов (включая суммы) на любом этапе, в том числе после
+# согласования. Назначается сотруднику с системной ролью менеджера или CFO.
+MANAGER_PLUS_SYSTEM_ROLES = ("manager", "cfo")
 
 _FALLBACK_SYSTEM_ROLE = {"cfo": "cfo", "ceo": "ceo"}
 
@@ -62,7 +68,17 @@ def user_for(db: Session, role_key: str) -> Optional[User]:
 
 def roles_of(db: Session, user: User) -> List[str]:
     """Роли согласования, которые сейчас выполняет пользователь."""
-    return [key for key in ASSIGNABLE_ROLES if (u := user_for(db, key)) is not None and u.id == user.id]
+    roles = [key for key in ASSIGNABLE_ROLES if (u := user_for(db, key)) is not None and u.id == user.id]
+    if "manager_plus" in roles and user.role not in MANAGER_PLUS_SYSTEM_ROLES:
+        roles.remove("manager_plus")
+    return roles
+
+
+def is_manager_plus(db: Session, user: Optional[User]) -> bool:
+    if user is None or user.role not in MANAGER_PLUS_SYSTEM_ROLES:
+        return False
+    u = user_for(db, "manager_plus")
+    return u is not None and u.id == user.id
 
 
 def describe(db: Session) -> List[dict]:

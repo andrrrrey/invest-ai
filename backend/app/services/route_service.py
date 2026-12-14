@@ -1,17 +1,18 @@
-"""Маршруты последовательного согласования.
+"""Маршруты согласования.
 
-* ``contract`` — смарт-контракты (Coin):
-  C&B → заказчик(и) (согласование потребности) → казначей системы Coin
-  (курс и включение в резерв) → финансовый директор.
-  Лидерские контракты (в рублях) идут без казначея Coin:
-  C&B → заказчик(и) → менеджер по премии → финансовый директор.
-  Если в контракте несколько заказчиков, каждый согласует по очереди.
-* ``order`` — проект приказа (ЛНА): C&B → юрист → CEO.
+* ``contract`` — смарт-контракты (Coin): C&B, заказчик(и) (согласование
+  потребности), казначей системы Coin (курс и включение в резерв),
+  финансовый директор. Лидерские контракты (в рублях) идут без казначея
+  Coin, но с менеджером по премии. Если в контракте несколько заказчиков,
+  этап создаётся на каждого.
 
-Этапы идут строго по очереди: следующий согласующий получает уведомление
-(в приложении и от бота в Mattermost) только после решения «Согласовать»
-предыдущего. «На доработку» закрывает текущий цикл; после исправления
-маршрут запускается заново (новый цикл).
+  Согласование **веерное** (параллельное): при отправке все согласующие
+  получают уведомление сразу, контракт согласован, когда согласовали все.
+  «На доработку» возвращает контракт автору, но уже принятые согласования
+  сохраняются: после исправления повторно решают только те, кто вернул
+  контракт или ещё не успел принять решение.
+* ``order`` — проект приказа (ЛНА): C&B → юрист → CEO, строго по очереди;
+  «На доработку» закрывает цикл, после исправления маршрут идёт заново.
 """
 
 from __future__ import annotations
@@ -56,6 +57,13 @@ STEP_HINTS = {
 }
 
 OPEN_STATUSES = ("waiting", "active")
+
+# Маршруты с веерным (параллельным) согласованием.
+PARALLEL_ROUTES = frozenset({"contract"})
+
+
+def is_parallel(route: str) -> bool:
+    return route in PARALLEL_ROUTES
 
 # Хуки завершения маршрута: (db, project, actor, comment) -> None
 _ON_COMPLETE: Dict[str, Callable] = {}
@@ -145,13 +153,39 @@ def current_cycle(db: Session, project_id: int, route: str) -> int:
     return last[0] if last else 0
 
 
-def active_step(db: Session, project_id: int, route: str) -> Optional[ApprovalStep]:
+def active_steps(db: Session, project_id: int, route: str) -> List[ApprovalStep]:
+    """Этапы, ожидающие решения (в веерном маршруте — все нерешённые)."""
     return (
         db.query(ApprovalStep)
         .filter(ApprovalStep.project_id == project_id, ApprovalStep.route == route,
                 ApprovalStep.status == "active")
-        .first()
+        .order_by(ApprovalStep.cycle, ApprovalStep.order_index)
+        .all()
     )
+
+
+def active_step(db: Session, project_id: int, route: str) -> Optional[ApprovalStep]:
+    steps = active_steps(db, project_id, route)
+    return steps[0] if steps else None
+
+
+def approved_assignee_ids(db: Session, project_id: int, route: str) -> List[int]:
+    """Кто уже согласовал в текущем цикле."""
+    cycle = current_cycle(db, project_id, route)
+    if not cycle:
+        return []
+    return [s.assignee_id for s in steps_of(db, project_id, route, cycle)
+            if s.status == "approved" and s.assignee_id]
+
+
+def pending_label(db: Session, project_id: int, route: str) -> Optional[str]:
+    """«Роль: ФИО» ожидающих решения согласующих (для реестров и BI)."""
+    parts = [
+        f"{approval_roles.ROLE_LABELS.get(s.role_key, s.role_key)}: "
+        f"{s.assignee.full_name if s.assignee else '—'}"
+        for s in active_steps(db, project_id, route)
+    ]
+    return "; ".join(parts) or None
 
 
 def cancel_open(db: Session, project_id: int, route: str) -> int:
@@ -183,27 +217,60 @@ def validate_route(db: Session, project: Project, route: str) -> List[tuple]:
 
 def start_route(db: Session, project: Project, route: str, actor: User,
                 *, attachment_id: Optional[int] = None) -> List[ApprovalStep]:
-    """Запустить новый цикл маршрута: первый этап сразу становится активным."""
+    """Запустить новый цикл маршрута.
+
+    Последовательный маршрут: активен первый этап. Веерный: активны все этапы
+    сразу; согласования из предыдущего цикла, закрытого возвратом на
+    доработку, переносятся (тот же согласующий на той же роли повторно не
+    решает)."""
     plan = validate_route(db, project, route)
     cancel_open(db, project.id, route)
-    cycle = current_cycle(db, project.id, route) + 1
+    prev_cycle = current_cycle(db, project.id, route)
+    carried: Dict[tuple, ApprovalStep] = {}
+    if is_parallel(route) and prev_cycle:
+        prev = steps_of(db, project.id, route, prev_cycle)
+        if any(s.status == "rework" for s in prev):
+            carried = {(s.role_key, s.assignee_id): s for s in prev if s.status == "approved"}
+    cycle = prev_cycle + 1
+    now = _now()
     steps = []
     for idx, (role_key, assignee) in enumerate(plan):
-        step = ApprovalStep(
-            project_id=project.id, route=route, cycle=cycle, order_index=idx,
-            role_key=role_key, assignee_id=assignee.id,
-            status="active" if idx == 0 else "waiting",
-            sent_at=_now() if idx == 0 else None,
-            attachment_id=attachment_id,
-        )
+        old = carried.get((role_key, assignee.id))
+        if old is not None:
+            step = ApprovalStep(
+                project_id=project.id, route=route, cycle=cycle, order_index=idx,
+                role_key=role_key, assignee_id=assignee.id, status="approved",
+                sent_at=old.sent_at, decided_at=old.decided_at,
+                decided_by_id=old.decided_by_id, comment=old.comment,
+                attachment_id=attachment_id,
+            )
+        else:
+            starts = idx == 0 or is_parallel(route)
+            step = ApprovalStep(
+                project_id=project.id, route=route, cycle=cycle, order_index=idx,
+                role_key=role_key, assignee_id=assignee.id,
+                status="active" if starts else "waiting",
+                sent_at=now if starts else None,
+                attachment_id=attachment_id,
+            )
         db.add(step)
         steps.append(step)
     db.commit()
     audit_service.log_event(
         action=f"route.{route}.started", actor_type="user", actor_id=str(actor.id),
-        target_type="project", target_id=str(project.id), meta={"cycle": cycle}, db=db,
+        target_type="project", target_id=str(project.id),
+        meta={"cycle": cycle, "parallel": is_parallel(route),
+              "carried": sum(1 for st in steps if st.status == "approved")}, db=db,
     )
-    _notify_step(db, project, steps[0], actor)
+    active = [s for s in steps if s.status == "active"]
+    if not active:
+        # Все согласования перенесены из прошлого цикла — маршрут пройден.
+        hook = _ON_COMPLETE.get(route)
+        if hook:
+            hook(db, project, actor, None)
+        return steps
+    for st in active:
+        _notify_step(db, project, st, actor)
     return steps
 
 
@@ -219,6 +286,9 @@ def sync_customers(db: Session, project: Project, actor: User, route: str = "con
       если этап заказчиков уже пройден — встают перед текущим активным этапом;
     * активным всегда становится первый открытый этап; его согласующий
       получает уведомление.
+
+    В веерном маршруте новые заказчики сразу получают активный этап и
+    уведомление.
 
     Возвращает ``True``, если маршрут изменился.
     """
@@ -240,6 +310,39 @@ def sync_customers(db: Session, project: Project, actor: User, route: str = "con
             changed = True
     present = {s.assignee_id for s in steps if s.role_key == "customer" and s.status != "cancelled"}
     new_ids = [uid for uid in wanted if uid not in present]
+
+    if is_parallel(route):
+        added = []
+        cycle = steps[0].cycle
+        cust_idx = [st.order_index for st in steps if st.role_key == "customer"]
+        insert_after = max(cust_idx) if cust_idx else 0
+        # Новые заказчики — сразу после этапов заказчиков (для порядка показа).
+        for st in steps:
+            if st.order_index > insert_after:
+                st.order_index += len(new_ids)
+        for n, uid in enumerate(new_ids):
+            st = ApprovalStep(project_id=project.id, route=route, cycle=cycle,
+                              order_index=insert_after + 1 + n, role_key="customer",
+                              assignee_id=uid, status="active", sent_at=_now())
+            db.add(st)
+            added.append(st)
+            changed = True
+        if not changed:
+            return False
+        db.commit()
+        audit_service.log_event(
+            action=f"route.{route}.customers_synced", actor_type="user", actor_id=str(actor.id),
+            target_type="project", target_id=str(project.id),
+            meta={"added": new_ids, "cycle": cycle}, db=db,
+        )
+        db.commit()
+        for st in added:
+            _notify_step(db, project, st, actor)
+        if not any(st.status in OPEN_STATUSES for st in steps_of(db, project.id, route, cycle)):
+            hook = _ON_COMPLETE.get(route)
+            if hook:
+                hook(db, project, actor, None)
+        return True
 
     ordered = list(steps)
     if new_ids:
@@ -305,11 +408,15 @@ def _notify_step(db: Session, project: Project, step: ApprovalStep, sender: Opti
     # Отменённые этапы (снятый с маршрута заказчик) в нумерации не участвуют.
     live = [s for s in steps_of(db, project.id, step.route, step.cycle) if s.status != "cancelled"]
     total = len(live) or len(route_roles(project, step.route))
-    pos = next((i for i, s in enumerate(live) if s.id == step.id), step.order_index)
-    lines = [f"Этап {pos + 1} из {total}: {hint}."]
+    if is_parallel(step.route):
+        done = sum(1 for s in live if s.status == "approved")
+        lines = [f"Параллельное согласование ({done} из {total} уже согласовали): {hint}."]
+    else:
+        pos = next((i for i, s in enumerate(live) if s.id == step.id), step.order_index)
+        lines = [f"Этап {pos + 1} из {total}: {hint}."]
     if sender is not None:
         lines.append(f"Отправил(а): {sender.full_name}.")
-    if 0 < pos < len(live):
+    if not is_parallel(step.route) and 0 < pos < len(live):
         prev = live[pos - 1]
         if prev.comment:
             lines.append(f"Комментарий предыдущего согласующего: {prev.comment}")
@@ -341,6 +448,8 @@ def decide(db: Session, step_id: int, actor: User, decision: str,
         raise HTTPException(status_code=404, detail="Этап согласования не найден")
     if step.status != "active":
         raise HTTPException(status_code=409, detail="Этот этап не ожидает решения — решение уже принято или очередь ещё не дошла")
+    if step.cycle != current_cycle(db, step.project_id, step.route):
+        raise HTTPException(status_code=409, detail="Этап относится к прошлому циклу согласования")
     if not can_decide(db, step, actor):
         raise HTTPException(status_code=403, detail="Решение по этому этапу принимает назначенный согласующий")
     project = db.get(Project, step.project_id)
@@ -371,6 +480,13 @@ def decide(db: Session, step_id: int, actor: User, decision: str,
         hook = _ON_REWORK.get(step.route)
         if hook:
             hook(db, project, actor, comment)
+        return step
+
+    if is_parallel(step.route):
+        if not any(s.status in OPEN_STATUSES for s in steps):
+            hook = _ON_COMPLETE.get(step.route)
+            if hook:
+                hook(db, project, actor, comment)
         return step
 
     nxt = next((s for s in steps if s.order_index > step.order_index and s.status == "waiting"), None)
@@ -447,7 +563,12 @@ def step_dict(db: Session, step: ApprovalStep, viewer: Optional[User] = None) ->
 def route_state(db: Session, project: Project, route: str, viewer: User) -> dict:
     cycle = current_cycle(db, project.id, route)
     steps = steps_of(db, project.id, route, cycle) if cycle else []
-    active = next((s for s in steps if s.status == "active"), None)
+    active_all = [s for s in steps if s.status == "active"]
+    # Текущий этап для зрителя: в веерном маршруте — его собственный.
+    own = next((s for s in active_all if viewer is not None and can_decide(db, s, viewer)
+                and s.assignee_id == viewer.id), None)
+    active = own or next((s for s in active_all if viewer is not None and can_decide(db, s, viewer)), None) \
+        or (active_all[0] if active_all else None)
     if not steps:
         state = "not_started"
     elif active is not None:
@@ -471,10 +592,12 @@ def route_state(db: Session, project: Project, route: str, viewer: User) -> dict
     return {
         "route": route,
         "title": ROUTE_TITLES[route],
+        "parallel": is_parallel(route),
         "cycle": cycle,
         "state": state,
         "steps": [step_dict(db, s, viewer) for s in steps] or preview,
         "current": step_dict(db, active, viewer) if active else None,
+        "pending": [step_dict(db, s, viewer) for s in active_all],
     }
 
 

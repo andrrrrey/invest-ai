@@ -92,12 +92,8 @@ def collect(
         else:
             reward = sum(_num(m.get("rewardRub")) for m in ms)
             coins = sum(_num(m.get("coins")) for m in ms)
-        active = route_service.active_step(db, p.id, "contract")
-        if active is not None:
-            from .approval_roles import ROLE_LABELS
-            stage = f"{ROLE_LABELS.get(active.role_key, active.role_key)}: " \
-                    f"{active.assignee.full_name if active.assignee else '—'}"
-        else:
+        stage = route_service.pending_label(db, p.id, "contract")
+        if stage is None:
             stage = {"approved": "Согласован всеми", "rework_needed": "Возвращён на доработку"}.get(p.status or "", "—")
         done = sum(1 for m in ms if m.get("status") in ("paid", "achieved"))
         rows.append({

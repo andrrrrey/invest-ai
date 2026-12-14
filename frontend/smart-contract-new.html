@@ -327,7 +327,7 @@
                             <option :value="u.id" x-text="personName(u)"></option>
                         </template>
                     </select>
-                    <span class="hint">Согласуют потребность — после C&amp;B, каждый заказчик по очереди. Можно выбрать нескольких.</span>
+                    <span class="hint">Согласуют потребность — параллельно с остальными согласующими. Можно выбрать нескольких.</span>
                 </div>
             </div>
 
@@ -984,14 +984,14 @@
                     <template x-for="(st, i) in routePreview()" :key="st.role">
                         <div style="display:flex;align-items:center;gap:8px">
                             <div style="background:white;border:1.5px solid #E5E5ED;border-radius:10px;padding:8px 12px">
-                                <div style="font-size:11px;color:var(--muted);font-weight:700" x-text="(i + 1) + '. ' + st.label"></div>
+                                <div style="font-size:11px;color:var(--muted);font-weight:700" x-text="st.label"></div>
                                 <div style="font-size:13px;font-weight:700" :style="st.name ? '' : 'color:var(--danger)'" x-text="st.name || 'не назначен'"></div>
                             </div>
-                            <i class="fas fa-chevron-right" style="color:#C7C7CC" x-show="i < routePreview().length - 1"></i>
+                            <i class="fas fa-plus" style="color:#C7C7CC;font-size:10px" x-show="i < routePreview().length - 1"></i>
                         </div>
                     </template>
                 </div>
-                <p class="hint" style="margin-top:8px">Баффет уведомит каждого согласующего по очереди. Контракт не переходит на следующий этап, пока текущий согласующий не подтвердит его или не вернёт на доработку.</p>
+                <p class="hint" style="margin-top:8px">Согласование параллельное: Баффет уведомит всех согласующих сразу, контракт согласован, когда подтвердят все. При возврате на доработку уже принятые согласования сохраняются — после исправления решают только вернувшие и те, кто ещё не ответил.</p>
             </div>
 
             <div class="panel-footer">
@@ -1070,7 +1070,7 @@ function scWizard() {
             needsRecruitment: false,
             documents: [],
             ownerUserId: null,        // ответственный (по умолчанию — текущий пользователь)
-            customerUserIds: [],      // заказчики — согласуют потребность (после C&B, по очереди)
+            customerUserIds: [],      // заказчики — согласуют потребность (параллельно с остальными)
             curatorUserId: null,      // куратор — просмотр и комментарии
             // ── Лидерский контракт ──
             fixedSalaryMonthly: 0,    // желаемая фиксированная часть (оклад), ₽/мес
@@ -1174,10 +1174,12 @@ function scWizard() {
                 // На согласовании контракт правят менеджер и CFO (маршрут продолжается);
                 // согласованный/отклонённый — только CFO. Статус при сохранении не меняется.
                 const role = getUserRole();
+                const managerPlus = ['manager', 'cfo'].includes(role)
+                    && (await refreshApprovalRoles()).includes('manager_plus');
                 this.keepStatus = (st === 'pending_approval' && ['manager', 'cfo'].includes(role))
-                    || (['approved', 'rejected'].includes(st) && role === 'cfo');
+                    || (['approved', 'rejected'].includes(st) && (role === 'cfo' || managerPlus));
                 this.editNotice = st === 'pending_approval'
-                    ? 'Контракт на согласовании — изменения увидят согласующие, маршрут продолжится с текущего этапа.'
+                    ? 'Контракт на согласовании — изменения увидят согласующие, маршрут продолжится, уже принятые решения сохранятся.''
                     : `Контракт ${st === 'approved' ? 'согласован' : 'отклонён'} — изменения без повторного согласования, они попадут в историю и аудит, автор получит уведомление.`;
                 if (!['draft', 'rework_needed'].includes(st) && !this.keepStatus) {
                     // Редактировать можно только черновик или контракт на доработке
@@ -1341,7 +1343,8 @@ function scWizard() {
             const customers = this.form.customerUserIds.length
                 ? this.form.customerUserIds.map((id, i) => ({ role: 'customer-' + id, label: 'Заказчик', name: (this.userById(id) || {}).full_name }))
                 : [{ role: 'customer', label: 'Заказчик', name: null }];
-            // Лидерский контракт — в рублях: вместо казначея Coin премию проверяет менеджер по премии.
+            // Лидерский контракт — в рублях: вместо казначея Coin премию проверяет менеджер по премии
+            // (назначается CFO в Настройках → Роли согласования). Все этапы идут параллельно.
             const third = this.isLeadership
                 ? { role: 'bonus_manager', label: 'Менеджер по премии', name: by.bonus_manager }
                 : { role: 'treasurer', label: 'Казначей Coin', name: by.treasurer };

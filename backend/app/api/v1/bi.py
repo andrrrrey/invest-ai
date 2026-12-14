@@ -235,15 +235,17 @@ def bi_contracts(p: _Params = Depends(), db: Session = Depends(get_db),
         else:
             reward = sum(_num(m.get("rewardRub")) or 0 for m in ms)
             coins = sum(_num(m.get("coins")) or 0 for m in ms)
-        active = route_service.active_step(db, pr.id, "contract")
+        active = route_service.active_steps(db, pr.id, "contract")
         rows.append({
             "id": pr.id,
             "name": pr.name,
             "sc_type": kind,
             "status": pr.status,
             "status_label": STATUS_LABELS.get(pr.status or "draft", pr.status),
-            "approval_stage": ROLE_LABELS.get(active.role_key, active.role_key) if active else None,
-            "approval_assignee": _person(active.assignee.full_name) if active and active.assignee else None,
+            "approval_stage": ", ".join(dict.fromkeys(
+                ROLE_LABELS.get(st.role_key, st.role_key) for st in active)) or None,
+            "approval_assignee": ", ".join(_person(st.assignee.full_name) for st in active
+                                          if st.assignee and st.assignee.full_name) or None,
             "owner": _person(pr.owner),
             "owner_user_id": pr.user_id,
             "customer": _persons(scd.get("customerName")),

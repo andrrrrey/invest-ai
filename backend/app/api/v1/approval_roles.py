@@ -39,6 +39,11 @@ def update_roles(
             u = db.get(User, user_id)
             if u is None or not u.is_active:
                 raise HTTPException(status_code=400, detail="Сотрудник не найден или неактивен")
+            if key == "manager_plus" and u.role not in approval_roles.MANAGER_PLUS_SYSTEM_ROLES:
+                raise HTTPException(
+                    status_code=400,
+                    detail="«Менеджер плюс» назначается сотруднику с ролью «Менеджер» или «CFO»",
+                )
         updates[key] = user_id
     settings_store.set_approval_roles(updates)
     return approval_roles.describe(db)
