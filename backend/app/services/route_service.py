@@ -502,6 +502,32 @@ def decide(db: Session, step_id: int, actor: User, decision: str,
     return step
 
 
+def activate_waiting_parallel(db: Session) -> int:
+    """Перевести на веерное согласование маршруты, запущенные ещё по очереди
+    (до перехода на параллельное согласование): этапы «в очереди» текущих
+    циклов становятся активными, их согласующие получают уведомление."""
+    waiting = (
+        db.query(ApprovalStep)
+        .filter(ApprovalStep.route.in_(tuple(PARALLEL_ROUTES)), ApprovalStep.status == "waiting")
+        .all()
+    )
+    activated = []
+    for step in waiting:
+        if step.cycle != current_cycle(db, step.project_id, step.route):
+            continue
+        step.status = "active"
+        step.sent_at = _now()
+        activated.append(step)
+    if not activated:
+        return 0
+    db.commit()
+    for step in activated:
+        project = db.get(Project, step.project_id)
+        if project is not None:
+            _notify_step(db, project, step, None)
+    return len(activated)
+
+
 def _apply_treasurer_rate(db: Session, project: Project, actor: User, rate: float) -> None:
     if rate <= 0:
         raise HTTPException(status_code=400, detail="Курс должен быть больше нуля")

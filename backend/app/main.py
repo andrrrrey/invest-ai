@@ -118,6 +118,17 @@ def on_startup():
     # Fail fast on insecure production configuration (default SECRET_KEY, CORS *, ...)
     settings.validate_for_production()
     init_db()
+    # Маршруты контрактов, запущенные до перехода на веерное согласование.
+    try:
+        from .database import SessionLocal
+        from .services.route_service import activate_waiting_parallel
+        db = SessionLocal()
+        try:
+            activate_waiting_parallel(db)
+        finally:
+            db.close()
+    except Exception:
+        logging.getLogger("hermes.route").exception("Не удалось перевести маршруты на веерное согласование")
     # Фоновые напоминания по дедлайнам (запустится только если включено и
     # настроен бот Mattermost; не должно ломать старт приложения).
     try:

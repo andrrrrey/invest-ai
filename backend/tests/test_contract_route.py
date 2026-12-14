@@ -215,3 +215,22 @@ def test_overdue_reminder(monkeypatch):
         assert step.reminded_at is not None
     finally:
         s.close()
+
+
+def test_legacy_sequential_route_activated(monkeypatch):
+    """Контракт, отправленный до перехода на веерное согласование."""
+    monkeypatch.setattr(mattermost_service, "is_configured", lambda: False)
+    setup_route_roles()
+    author, customer = mk_user("owner"), mk_user("manager")
+    pid = _contract(author, customer)
+    _submit(author, pid)
+    s = SessionLocal()
+    try:
+        for st in s.query(ApprovalStep).filter_by(project_id=pid).all():
+            if st.order_index > 0:
+                st.status, st.sent_at = "waiting", None
+        s.commit()
+        assert route_service.activate_waiting_parallel(s) == 3
+    finally:
+        s.close()
+    assert [st["status"] for st in _route(author, pid)["steps"]] == ["active"] * 4
