@@ -3,7 +3,10 @@ Excel export service — builds a .xlsx workbook for portfolio management report
 """
 
 import io
+import math
+
 from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
@@ -33,6 +36,28 @@ def _apply_header(ws, values: list[str], row: int = 1):
         cell.fill = _header_fill()
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.border = _BORDER
+
+
+def _safe_value(value):
+    """Значение, которое openpyxl гарантированно запишет в ячейку."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, (list, tuple, set)):
+        value = ", ".join(str(v) for v in value)
+    elif isinstance(value, dict):
+        value = "; ".join(f"{k}: {v}" for k, v in value.items())
+    if isinstance(value, str):
+        # Управляющие символы (вставка из Word) недопустимы в xlsx.
+        return ILLEGAL_CHARACTERS_RE.sub(" ", value)
+    return value
+
+
+def _append_row(ws, values):
+    """``ws.append`` для пользовательских данных: текст с «=» не станет формулой."""
+    ws.append([_safe_value(v) for v in values])
+    for cell in ws[ws.max_row]:
+        if cell.data_type == "f":
+            cell.data_type = "s"
 
 
 def _auto_width(ws, min_width: int = 10, max_width: int = 40):
@@ -200,7 +225,7 @@ def _sheet_all_projects(wb: Workbook, projects: list[dict]):
             sc.get("scType"), sc.get("contractType"),
             sc.get("totalRewardRub"), sc.get("totalCoins"),
         ]
-        ws.append(row)
+        _append_row(ws, row)
         row_idx = ws.max_row
         fill = _risk_fill(risk_level)
         for col_idx in range(1, len(headers) + 1):
@@ -239,7 +264,7 @@ def _sheet_annual_cash_flows(wb: Workbook, projects: list[dict]):
             # Pad or trim to 6 values (Year 0..5)
             values = list(series[:6]) + [None] * max(0, 6 - len(series))
             row_data = [name if first_row else "", label] + values
-            ws.append(row_data)
+            _append_row(ws, row_data)
             row_idx = ws.max_row
             for col_idx in range(1, len(top_headers) + 1):
                 cell = ws.cell(row=row_idx, column=col_idx)
@@ -264,7 +289,7 @@ def _sheet_quarterly_user_metrics(wb: Workbook, projects: list[dict]):
         m = p.get("metrics") or {}
 
         if p.get("project_type") == "operational":
-            ws.append([name, "Операционный проект — квартальные данные недоступны"])
+            _append_row(ws, [name, "Операционный проект — квартальные данные недоступны"])
             ws.cell(ws.max_row, 1).font = Font(italic=True, color="FF888888")
             continue
 
@@ -285,7 +310,7 @@ def _sheet_quarterly_user_metrics(wb: Workbook, projects: list[dict]):
         rev_flat = flatten_matrix(revenue)
 
         for label, values in [("Платные пользователи", pu_flat), ("Выручка (₽)", rev_flat)]:
-            ws.append([name, label] + values[:20])
+            _append_row(ws, [name, label] + values[:20])
             row_idx = ws.max_row
             for col_idx in range(1, len(top_headers) + 1):
                 ws.cell(row=row_idx, column=col_idx).border = _BORDER
@@ -324,7 +349,7 @@ def _sheet_operational_applications(wb: Workbook, projects: list[dict]):
                     budget_total += float(v or 0)
                 except (TypeError, ValueError):
                     pass
-        ws.append([
+        _append_row(ws, [
             p.get("id"), p.get("name"), fm.get("op_category"),
             fm.get("op_mvz_main"), fm.get("op_mvz_sub1"), fm.get("op_mvz_sub2"),
             fm.get("op_investment_type"), fm.get("op_requested_resource"),
@@ -371,7 +396,7 @@ def _sheet_application_budgets(wb: Workbook, projects: list[dict]):
             totals = list(brow.get("annual_totals") or [])
             padded = totals + [None] * max(0, max_years - len(totals))
             row_total = sum(float(v or 0) for v in totals) if totals else None
-            ws.append([name if first else "", brow.get("category")] + padded[:max_years] + [row_total])
+            _append_row(ws, [name if first else "", brow.get("category")] + padded[:max_years] + [row_total])
             for col_idx in range(1, len(headers) + 1):
                 ws.cell(row=ws.max_row, column=col_idx).border = _BORDER
             first = False
@@ -395,7 +420,7 @@ def _sheet_smart_contracts(wb: Workbook, projects: list[dict]):
             continue
         sc = p.get("smart_contract_data") or {}
         lt = sc.get("leadershipTotals") or {}
-        ws.append([
+        _append_row(ws, [
             p.get("id"), sc.get("name") or p.get("name"), sc.get("scType"),
             sc.get("contractType"), sc.get("curator"), p.get("status"),
             sc.get("shortDescription"), sc.get("businessEffect"),
@@ -432,10 +457,10 @@ def _sheet_smart_contract_milestones(wb: Workbook, projects: list[dict]):
         first = True
         for ms in (sc.get("milestones") or []):
             crit = ms.get("criteria") or {}
-            smart = ", ".join(k for k, v in crit.items() if v) if isinstance(crit, dict) else ""
-            ws.append([
-                cname if first else "", ms.get("title"), ms.get("description"),
-                ms.get("targetDate"), ms.get("rewardRub"), ms.get("coins"), smart,
+            smart = ", ".join(k for k, v in crit.items() if v) if isinstance(crit, dict) else crit
+            _append_row(ws, [
+                cname if first else "", ms.get("name") or ms.get("title"), ms.get("description"),
+                ms.get("deadline") or ms.get("targetDate"), ms.get("rewardRub"), ms.get("coins"), smart,
             ])
             for col_idx in range(1, len(headers) + 1):
                 ws.cell(row=ws.max_row, column=col_idx).border = _BORDER
@@ -463,7 +488,7 @@ def _sheet_smart_contract_team(wb: Workbook, projects: list[dict]):
         cname = sc.get("name") or p.get("name", "—")
         first = True
         for t in (sc.get("team") or []):
-            ws.append([cname if first else "", t.get("name"), t.get("role"), t.get("coins")])
+            _append_row(ws, [cname if first else "", t.get("name"), t.get("role"), t.get("coins")])
             for col_idx in range(1, len(headers) + 1):
                 ws.cell(row=ws.max_row, column=col_idx).border = _BORDER
             first = False
@@ -480,7 +505,7 @@ def _sheet_ai_commentary(wb: Workbook, projects: list[dict], ai_commentaries: di
 
     for p in projects:
         commentary = ai_commentaries.get(p.get("id"), "—")
-        ws.append([p.get("name", "—"), commentary])
+        _append_row(ws, [p.get("name", "—"), commentary])
         row_idx = ws.max_row
         ws.row_dimensions[row_idx].height = 60
         for col_idx in (1, 2):
