@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from ..models.project import Project
 from ..models.user import User
 from . import route_service
-from .contract_utils import SC_TYPE_LABELS, sc_type_of
+from .contract_utils import SC_TYPE_LABELS, normalized_data, sc_type_of, to_number
 
 STATUS_LABELS = {
     "draft": "Черновик",
@@ -50,13 +50,6 @@ def _fmt_date(value) -> str:
     return d.strftime("%d.%m.%Y") if d else ""
 
 
-def _num(value) -> float:
-    try:
-        return float(value or 0)
-    except (TypeError, ValueError):
-        return 0.0
-
-
 def collect(
     db: Session,
     user: User,
@@ -84,14 +77,14 @@ def collect(
             continue
         if date_to and created and created > date_to:
             continue
-        scd = p.smart_contract_data or {}
-        ms = scd.get("milestones") or []
+        scd = normalized_data(p.smart_contract_data)
+        ms = scd["milestones"]
         if kind == "leadership":
-            reward = _num((scd.get("leadershipTotals") or {}).get("grand")) or sum(_num(m.get("rewardRub")) for m in ms)
+            reward = to_number(scd["leadershipTotals"].get("grand")) or sum(to_number(m.get("rewardRub")) for m in ms)
             coins = None
         else:
-            reward = sum(_num(m.get("rewardRub")) for m in ms)
-            coins = sum(_num(m.get("coins")) for m in ms)
+            reward = sum(to_number(m.get("rewardRub")) for m in ms)
+            coins = sum(to_number(m.get("coins")) for m in ms)
         stage = route_service.pending_label(db, p.id, "contract")
         if stage is None:
             stage = {"approved": "Согласован всеми", "rework_needed": "Возвращён на доработку"}.get(p.status or "", "—")
@@ -109,7 +102,7 @@ def collect(
             "business_unit": p.business_unit or "",
             "reward_rub": round(reward, 2),
             "coins": round(coins) if coins is not None else None,
-            "rate": _num(scd.get("navRate")) if kind == "smart" and scd.get("navRate") else None,
+            "rate": to_number(scd.get("navRate")) if kind == "smart" and scd.get("navRate") else None,
             "milestones": f"{done}/{len(ms)}",
             "created": _fmt_date(p.created_at),
             "deadline": _fmt_date(scd.get("deadline")),
@@ -126,6 +119,8 @@ def describe_filters(sc_type, statuses, date_from, date_to, owner_name) -> str:
         parts.append("статусы: " + ", ".join(STATUS_LABELS.get(s, s) for s in statuses))
     if date_from or date_to:
         parts.append(f"создан: {_fmt_date(date_from) or '…'} – {_fmt_date(date_to) or '…'}")
+    else:
+        parts.append("за всё время")
     if owner_name:
         parts.append(f"ответственный: {owner_name}")
     return "; ".join(parts)
@@ -134,7 +129,7 @@ def describe_filters(sc_type, statuses, date_from, date_to, owner_name) -> str:
 def build_excel(rows: List[dict], filters_text: str) -> io.BytesIO:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font
-    from .export_excel import _BORDER, _apply_header, _auto_width
+    from .export_excel import _BORDER, _append_row, _apply_header, _auto_width
 
     wb = Workbook()
     ws = wb.active
@@ -144,7 +139,7 @@ def build_excel(rows: List[dict], filters_text: str) -> io.BytesIO:
     _apply_header(ws, [title for _, title in COLUMNS], row=4)
     ws.freeze_panes = "A5"
     for r in rows:
-        ws.append([r.get(key) for key, _ in COLUMNS])
+        _append_row(ws, [r.get(key) for key, _ in COLUMNS])
         for col_idx in range(1, len(COLUMNS) + 1):
             cell = ws.cell(row=ws.max_row, column=col_idx)
             cell.border = _BORDER

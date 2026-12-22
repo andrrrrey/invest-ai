@@ -22,6 +22,7 @@ from ...models.user import User
 from ...auth import require_not_owner
 from ... import settings_store
 from ...services import ai_service
+from ...services.contract_utils import is_contract, normalized_data
 from ...services.export_excel import build_excel
 from ...services.export_pdf import build_pdf
 
@@ -76,7 +77,8 @@ def _clean_ai_text(value) -> str:
 
 class ExportRequest(BaseModel):
     format: Literal["pdf", "excel"]
-    project_ids: list[int] | None = None   # None = all projects
+    # None допустим только с project_kind="smart" — тогда берутся все контракты
+    project_ids: list[int] | None = None
     project_kind: Literal["all", "regular", "smart"] = "all"
     period_label: str = "Весь период"
     detail_level: Literal["summary", "full"] = "summary"
@@ -160,7 +162,9 @@ def _project_to_dict(p: Project) -> dict:
         "metrics":        p.metrics,
         "risks_data":     p.risks_data,
         "value_score_data": p.value_score_data,
-        "smart_contract_data": p.smart_contract_data,
+        "smart_contract_data": (
+            normalized_data(p.smart_contract_data) if is_contract(p) else p.smart_contract_data
+        ),
         "status":         p.status,
         "decision_route": p.decision_route,
         "forecast_data":  p.forecast_data,
@@ -203,13 +207,18 @@ def export_report(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_not_owner),
 ):
-    # A report is always built for a specific project (or projects) — a project
-    # must be selected on the client. Reports over the whole portfolio are not allowed.
-    if not req.project_ids:
+    # A report is built for the selected project(s). The only bulk report allowed
+    # is «все контракты»: project_kind="smart" without explicit project_ids.
+    all_contracts = not req.project_ids and req.project_kind == "smart"
+    if not req.project_ids and not all_contracts:
         raise HTTPException(status_code=400, detail="Необходимо выбрать проект")
 
     # Load projects
-    q = db.query(Project).filter(Project.id.in_(req.project_ids))
+    q = db.query(Project)
+    if all_contracts:
+        q = q.filter(Project.project_type == "smart_contract")
+    else:
+        q = q.filter(Project.id.in_(req.project_ids))
 
     # An owner may only export their own projects — never another owner's data
     # via a directly-supplied project_id (IDOR). CEO/CFO/manager see the whole
@@ -220,7 +229,7 @@ def export_report(
     projects_orm = q.order_by(Project.created_at.desc()).all()
 
     if not projects_orm:
-        raise HTTPException(status_code=404, detail="Проекты не найдены")
+        raise HTTPException(status_code=404, detail="Контракты не найдены" if all_contracts else "Проекты не найдены")
 
     projects = [_project_to_dict(p) for p in projects_orm]
     # Attach the Факт/План metrics so the PDF report can include them.
@@ -238,10 +247,13 @@ def export_report(
     # AI generation (optional) — per-project commentary only.
     # Respect the global AI egress gate: never call external providers when
     # AI is disabled, even if the client requested include_ai.
+    # The bulk contracts report skips AI: one model call per contract would run
+    # past the proxy timeout.
+    include_ai = req.include_ai and not all_contracts
     ai_commentaries: dict[int, str] = {}
     portfolio_commentary = ""
 
-    if req.include_ai and settings_store.is_ai_enabled():
+    if include_ai and settings_store.is_ai_enabled():
         for p in projects:
             try:
                 result = ai_service.analyze_project(p, p.get("metrics") or {})
@@ -255,7 +267,7 @@ def export_report(
             projects=projects,
             stats=stats,
             detail_level=req.detail_level,
-            include_ai=req.include_ai,
+            include_ai=include_ai,
             ai_commentaries=ai_commentaries,
             period_label=req.period_label,
         )
@@ -266,7 +278,7 @@ def export_report(
             projects=projects,
             stats=stats,
             detail_level=req.detail_level,
-            include_ai=req.include_ai,
+            include_ai=include_ai,
             portfolio_commentary=portfolio_commentary,
             ai_commentaries=ai_commentaries,
             period_label=req.period_label,
@@ -274,6 +286,11 @@ def export_report(
         )
         media_type = "application/pdf"
         filename   = "report.pdf"
+
+    if all_contracts:
+        ext = "xlsx" if req.format == "excel" else "pdf"
+        name = f"Все_контракты_{_dt.date.today():%Y-%m-%d}.{ext}"
+        return StreamingResponse(buf, media_type=media_type, headers=_attachment_headers(name))
 
     return StreamingResponse(
         buf,

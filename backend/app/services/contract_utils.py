@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import math
+
 SC_TYPES = ("smart", "leadership")
 
 SC_TYPE_LABELS = {
@@ -19,6 +21,38 @@ def sc_type_of(project) -> str:
     """Вид контракта: ``smart`` (по умолчанию) или ``leadership``."""
     scd = getattr(project, "smart_contract_data", None) or {}
     return "leadership" if scd.get("scType") == "leadership" else "smart"
+
+
+def to_number(value) -> float:
+    """Число из JSON контракта: понимает «1 000,5»; мусор, NaN и inf — это 0."""
+    if isinstance(value, str):
+        value = "".join(value.split()).replace(",", ".")
+    try:
+        n = float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return n if math.isfinite(n) else 0.0
+
+
+def normalized_data(scd) -> dict:
+    """Копия ``smart_contract_data``, безопасная для отчётов.
+
+    JSON контракта свободной формы, и одна запись с неожиданной структурой не
+    должна ронять выгрузку всех остальных контрактов.
+    """
+    data = dict(scd) if isinstance(scd, dict) else {}
+    for key in ("milestones", "team"):
+        items = data.get(key)
+        data[key] = [dict(i) for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+        for item in data[key]:
+            for field in ("rewardRub", "coins"):
+                if item.get(field) is not None:
+                    item[field] = to_number(item[field])
+    if not isinstance(data.get("leadershipTotals"), dict):
+        data["leadershipTotals"] = {}
+    if data.get("variableTotal") is not None:
+        data["variableTotal"] = to_number(data["variableTotal"])
+    return data
 
 
 def is_contract(project) -> bool:

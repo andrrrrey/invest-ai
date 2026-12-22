@@ -246,6 +246,16 @@
             <!-- ═══ Реестр контрактов ═══ -->
             <template x-if="reportKind === 'registry'">
             <div>
+            <div class="report-section-label">Реестр за всё время</div>
+            <div class="settings-card" style="margin-bottom:24px">
+                <div style="color:#8E8E93;font-size:13px;margin-bottom:4px">
+                    Все смарт- и лидерские контракты, заведённые за всё время, в любом статусе. Фильтры ниже не применяются.
+                </div>
+                <button class="btn btn-primary" style="width: 100%; padding: 16px; margin-top: 12px;" @click="generateRegistry(true)" :disabled="loading">
+                    <template x-if="!loading"><span><i class="fas fa-download" style="margin-right: 10px;"></i> Выгрузить все контракты за всё время</span></template>
+                    <template x-if="loading"><span><i class="fas fa-spinner fa-spin" style="margin-right: 10px;"></i> Формирование...</span></template>
+                </button>
+            </div>
             <div class="report-section-label">Фильтры реестра</div>
             <div class="settings-card">
                 <div class="form-row">
@@ -290,7 +300,7 @@
                 </div>
                 <div x-show="error" style="background:#FFE5E5;color:#EB5757;padding:12px 16px;border-radius:10px;margin-bottom:16px;font-size:13px" x-text="error"></div>
                 <button class="btn btn-primary" style="width: 100%; padding: 16px; margin-top: 12px;" @click="generateRegistry()" :disabled="loading">
-                    <template x-if="!loading"><span><i class="fas fa-download" style="margin-right: 10px;"></i> Выгрузить реестр</span></template>
+                    <template x-if="!loading"><span><i class="fas fa-download" style="margin-right: 10px;"></i> Выгрузить реестр по фильтрам</span></template>
                     <template x-if="loading"><span><i class="fas fa-spinner fa-spin" style="margin-right: 10px;"></i> Формирование...</span></template>
                 </button>
             </div>
@@ -314,6 +324,9 @@
                         <label>Выбор проекта</label>
                         <select class="input-field" x-model="selectedProjectId">
                             <option value="">— Выберите проект —</option>
+                            <template x-if="projectKind !== 'regular' && contractsCount() > 0">
+                                <option value="all_contracts" x-text="'Все смарт- и лидерские контракты (' + contractsCount() + ')'"></option>
+                            </template>
                             <template x-for="p in filteredProjects()" :key="p.id">
                                 <option :value="p.id" x-text="p.name"></option>
                             </template>
@@ -321,7 +334,7 @@
                     </div>
                 </div>
 
-                <div class="form-row">
+                <div class="form-row" x-show="selectedProjectId !== 'all_contracts'">
                     <div class="form-group" style="justify-content: center;">
                         <label class="checkbox-group">
                             <input type="checkbox" x-model="includeAi">
@@ -413,6 +426,9 @@
                     }
                 },
 
+                contractsCount() {
+                    return this.projects.filter(p => p.project_type === 'smart_contract').length;
+                },
                 filteredProjects() {
                     if (this.projectKind === 'smart') {
                         return this.projects.filter(p => p.project_type === 'smart_contract');
@@ -432,14 +448,15 @@
                     const a = document.createElement('a');
                     a.href = url; a.download = name;
                     document.body.appendChild(a); a.click(); document.body.removeChild(a);
-                    URL.revokeObjectURL(url);
+                    // Не сразу: иначе часть браузеров обрывает скачивание.
+                    setTimeout(() => URL.revokeObjectURL(url), 60000);
                 },
 
-                async generateRegistry() {
+                async generateRegistry(allTime = false) {
                     this.loading = true;
                     this.error = null;
                     try {
-                        const body = {
+                        const body = allTime ? { format: this.format } : {
                             format: this.format,
                             sc_type: this.reg.sc_type || null,
                             owner_id: this.reg.owner_id ? parseInt(this.reg.owner_id) : null,
@@ -470,12 +487,13 @@
                     this.loading = true;
                     this.error = null;
                     try {
+                        const allContracts = this.selectedProjectId === 'all_contracts';
                         const body = {
                             format: this.format,
-                            project_ids: [parseInt(this.selectedProjectId)],
-                            project_kind: this.projectKind,
+                            project_ids: allContracts ? null : [parseInt(this.selectedProjectId)],
+                            project_kind: allContracts ? 'smart' : this.projectKind,
                             detail_level: 'full',
-                            include_ai: this.includeAi,
+                            include_ai: this.includeAi && !allContracts,
                         };
                         const res = await authFetch('/api/v1/export/', {
                             method: 'POST',
@@ -487,15 +505,7 @@
                             this.error = msg;
                             return;
                         }
-                        const blob = await res.blob();
-                        const url  = URL.createObjectURL(blob);
-                        const a    = document.createElement('a');
-                        a.href     = url;
-                        a.download = this.format === 'pdf' ? 'report.pdf' : 'report.xlsx';
-                        document.body.appendChild(a);
-                        a.click();
-                        document.body.removeChild(a);
-                        URL.revokeObjectURL(url);
+                        await this._download(res, this.format === 'pdf' ? 'report.pdf' : 'report.xlsx');
                     } catch (e) {
                         if (e.message !== 'Unauthorized') this.error = 'Ошибка соединения с сервером';
                     } finally {
