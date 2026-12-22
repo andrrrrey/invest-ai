@@ -87,8 +87,7 @@ def test_all_contracts_export_survives_odd_data():
         assert r.content[:4] == b"%PDF"
 
 
-def test_bulk_export_only_for_contracts():
+def test_bulk_export_requires_kind():
     cfo = mk_user("cfo")
-    for kind in ("all", "regular"):
-        r = client.post("/api/v1/export/", headers=auth(cfo), json={"format": "excel", "project_kind": kind})
-        assert r.status_code == 400
+    r = client.post("/api/v1/export/", headers=auth(cfo), json={"format": "excel", "project_kind": "all"})
+    assert r.status_code == 400

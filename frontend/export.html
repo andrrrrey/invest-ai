@@ -213,7 +213,7 @@
                     <div class="export-icon pdf-icon" style="background:#EEF0FF;color:#5E5CE6"><i class="fas fa-file-lines"></i></div>
                     <div class="export-info">
                         <h3>Отчёт по проекту</h3>
-                        <p>Подробный отчёт по выбранному проекту или контракту</p>
+                        <p>Подробный отчёт по одному или сразу по всем проектам</p>
                     </div>
                 </div>
                 <div class="export-card" :class="{ selected: reportKind === 'registry' }" @click="reportKind = 'registry'; error = null">
@@ -324,6 +324,9 @@
                         <label>Выбор проекта</label>
                         <select class="input-field" x-model="selectedProjectId">
                             <option value="">— Выберите проект —</option>
+                            <template x-if="projectKind !== 'smart' && regularCount() > 0">
+                                <option value="all_regular" x-text="'Все обычные проекты (' + regularCount() + ')'"></option>
+                            </template>
                             <template x-if="projectKind !== 'regular' && contractsCount() > 0">
                                 <option value="all_contracts" x-text="'Все смарт- и лидерские контракты (' + contractsCount() + ')'"></option>
                             </template>
@@ -334,7 +337,7 @@
                     </div>
                 </div>
 
-                <div class="form-row" x-show="selectedProjectId !== 'all_contracts'">
+                <div class="form-row" x-show="!bulkKind()">
                     <div class="form-group" style="justify-content: center;">
                         <label class="checkbox-group">
                             <input type="checkbox" x-model="includeAi">
@@ -346,7 +349,7 @@
                 <div x-show="error" style="background:#FFE5E5;color:#EB5757;padding:12px 16px;border-radius:10px;margin-bottom:16px;font-size:13px" x-text="error"></div>
 
                 <div x-show="!selectedProjectId" style="color:#8E8E93;font-size:13px;margin-bottom:4px">
-                    Выберите проект, чтобы сформировать отчёт.
+                    Выберите проект или пункт «Все…», чтобы сформировать отчёт.
                 </div>
                 <button class="btn btn-primary" style="width: 100%; padding: 16px; margin-top: 12px;"
                         @click="generate()" :disabled="loading || !selectedProjectId">
@@ -426,6 +429,13 @@
                     }
                 },
 
+                // Вид массовой выгрузки, если вместо проекта выбрано «Все …».
+                bulkKind() {
+                    return { all_contracts: 'smart', all_regular: 'regular' }[this.selectedProjectId] || null;
+                },
+                regularCount() {
+                    return this.projects.filter(p => p.project_type !== 'smart_contract').length;
+                },
                 contractsCount() {
                     return this.projects.filter(p => p.project_type === 'smart_contract').length;
                 },
@@ -487,13 +497,13 @@
                     this.loading = true;
                     this.error = null;
                     try {
-                        const allContracts = this.selectedProjectId === 'all_contracts';
+                        const bulkKind = this.bulkKind();
                         const body = {
                             format: this.format,
-                            project_ids: allContracts ? null : [parseInt(this.selectedProjectId)],
-                            project_kind: allContracts ? 'smart' : this.projectKind,
+                            project_ids: bulkKind ? null : [parseInt(this.selectedProjectId)],
+                            project_kind: bulkKind || this.projectKind,
                             detail_level: 'full',
-                            include_ai: this.includeAi && !allContracts,
+                            include_ai: this.includeAi && !bulkKind,
                         };
                         const res = await authFetch('/api/v1/export/', {
                             method: 'POST',

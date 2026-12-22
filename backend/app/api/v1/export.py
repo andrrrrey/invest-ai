@@ -8,11 +8,13 @@ from typing import List, Literal, Optional
 from datetime import date as _date
 import datetime as _dt
 import json
+import math
 import re
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ...database import get_db
@@ -22,7 +24,7 @@ from ...models.user import User
 from ...auth import require_not_owner
 from ... import settings_store
 from ...services import ai_service
-from ...services.contract_utils import is_contract, normalized_data
+from ...services.contract_utils import is_contract, normalized_data, to_number
 from ...services.export_excel import build_excel
 from ...services.export_pdf import build_pdf
 
@@ -77,12 +79,53 @@ def _clean_ai_text(value) -> str:
 
 class ExportRequest(BaseModel):
     format: Literal["pdf", "excel"]
-    # None допустим только с project_kind="smart" — тогда берутся все контракты
+    # Без project_ids выгружаются все записи вида project_kind:
+    # "smart" — все контракты, "regular" — все обычные проекты.
     project_ids: list[int] | None = None
     project_kind: Literal["all", "regular", "smart"] = "all"
     period_label: str = "Весь период"
     detail_level: Literal["summary", "full"] = "summary"
     include_ai: bool = False
+
+
+def _as_dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _regular_fields(p: Project) -> dict:
+    """JSON-поля проекта, приведённые к ожидаемой структуре: одна запись с
+    неожиданными данными не должна ронять выгрузку всех проектов."""
+    fm = dict(_as_dict(p.financial_model))
+    rows = fm.get("op_budget_rows")
+    if rows is not None:
+        fm["op_budget_rows"] = [
+            {**r, "annual_totals": [to_number(v) for v in r["annual_totals"]]
+                if isinstance(r.get("annual_totals"), list) else []}
+            for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)
+        ]
+    if not isinstance(fm.get("op_value_drivers"), (list, type(None))):
+        fm["op_value_drivers"] = [fm["op_value_drivers"]]
+
+    metrics = dict(_as_dict(p.metrics))
+    for key in ("annualRevenue", "totalCosts", "netCashFlow", "discountedCF",
+                "cumulativeDcfSeries", "paidUsers", "revenue"):
+        if key in metrics and not isinstance(metrics[key], list):
+            metrics[key] = []
+
+    risks = dict(_as_dict(p.risks_data))
+    for key in ("ai_assessment", "risk_scores"):
+        if key in risks:
+            risks[key] = _as_dict(risks[key])
+    for key in ("risks", "risk_reasons", "controls", "stage_gate_recommendations"):
+        if risks.get(key) and not isinstance(risks[key], list):
+            risks[key] = [risks[key]]
+
+    return {
+        "financial_model": fm,
+        "metrics": metrics,
+        "risks_data": risks,
+        "value_score_data": _as_dict(p.value_score_data),
+    }
 
 
 def _compute_stats(projects: list[Project]) -> dict:
@@ -100,17 +143,21 @@ def _compute_stats(projects: list[Project]) -> dict:
         pt = p.project_type or "investment"
         by_type[pt] = by_type.get(pt, 0) + 1
 
-        metrics = p.metrics or {}
+        metrics = _as_dict(p.metrics)
         if metrics and pt == "investment" and st != "rejected":
-            npv = metrics.get("npv", 0) or 0
-            total_npv += npv
+            total_npv += to_number(metrics.get("npv"))
             irr = metrics.get("irr")
             if irr is not None:
-                irr_values.append(float(irr))
+                try:
+                    irr = float(irr)
+                except (TypeError, ValueError):
+                    irr = math.nan
+                if math.isfinite(irr):
+                    irr_values.append(irr)
 
-        risks = p.risks_data or {}
+        risks = _as_dict(p.risks_data)
         if risks:
-            ai = risks.get("ai_assessment") or {}
+            ai = _as_dict(risks.get("ai_assessment"))
             if ai.get("risk_level") == "высокий":
                 high_risk_count += 1
                 continue
@@ -123,7 +170,7 @@ def _compute_stats(projects: list[Project]) -> dict:
     approved_investment = 0.0
     for p in projects:
         if p.status == "approved":
-            fm = p.financial_model or {}
+            fm = _as_dict(p.financial_model)
             try:
                 capex = abs(float(fm.get("initialInvestment") or 0))
                 approved_investment += capex
@@ -157,11 +204,9 @@ def _project_to_dict(p: Project) -> dict:
         "stage":          p.stage,
         "start_date":     str(p.start_date) if p.start_date else None,
         "platform":       p.platform,
-        "project_type":   p.project_type,
-        "financial_model": p.financial_model,
-        "metrics":        p.metrics,
-        "risks_data":     p.risks_data,
-        "value_score_data": p.value_score_data,
+        # NULL — старые инвестиционные проекты
+        "project_type":   p.project_type or "investment",
+        **_regular_fields(p),
         "smart_contract_data": (
             normalized_data(p.smart_contract_data) if is_contract(p) else p.smart_contract_data
         ),
@@ -207,16 +252,18 @@ def export_report(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_not_owner),
 ):
-    # A report is built for the selected project(s). The only bulk report allowed
-    # is «все контракты»: project_kind="smart" without explicit project_ids.
-    all_contracts = not req.project_ids and req.project_kind == "smart"
-    if not req.project_ids and not all_contracts:
+    # A report is built for the selected project(s), or in bulk for one kind:
+    # all contracts ("smart") or all regular projects ("regular").
+    bulk = not req.project_ids
+    if bulk and req.project_kind == "all":
         raise HTTPException(status_code=400, detail="Необходимо выбрать проект")
 
     # Load projects
     q = db.query(Project)
-    if all_contracts:
+    if bulk and req.project_kind == "smart":
         q = q.filter(Project.project_type == "smart_contract")
+    elif bulk:
+        q = q.filter(or_(Project.project_type.is_(None), Project.project_type != "smart_contract"))
     else:
         q = q.filter(Project.id.in_(req.project_ids))
 
@@ -229,7 +276,7 @@ def export_report(
     projects_orm = q.order_by(Project.created_at.desc()).all()
 
     if not projects_orm:
-        raise HTTPException(status_code=404, detail="Контракты не найдены" if all_contracts else "Проекты не найдены")
+        raise HTTPException(status_code=404, detail="Контракты не найдены" if bulk and req.project_kind == "smart" else "Проекты не найдены")
 
     projects = [_project_to_dict(p) for p in projects_orm]
     # Attach the Факт/План metrics so the PDF report can include them.
@@ -247,9 +294,9 @@ def export_report(
     # AI generation (optional) — per-project commentary only.
     # Respect the global AI egress gate: never call external providers when
     # AI is disabled, even if the client requested include_ai.
-    # The bulk contracts report skips AI: one model call per contract would run
+    # Bulk reports skip AI: one model call per project would run
     # past the proxy timeout.
-    include_ai = req.include_ai and not all_contracts
+    include_ai = req.include_ai and not bulk
     ai_commentaries: dict[int, str] = {}
     portfolio_commentary = ""
 
@@ -287,9 +334,9 @@ def export_report(
         media_type = "application/pdf"
         filename   = "report.pdf"
 
-    if all_contracts:
+    if bulk:
         ext = "xlsx" if req.format == "excel" else "pdf"
-        name = f"Все_контракты_{_dt.date.today():%Y-%m-%d}.{ext}"
+        name = f"{'Все_контракты' if req.project_kind == 'smart' else 'Все_проекты'}_{_dt.date.today():%Y-%m-%d}.{ext}"
         return StreamingResponse(buf, media_type=media_type, headers=_attachment_headers(name))
 
     return StreamingResponse(
